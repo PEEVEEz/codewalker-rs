@@ -15,6 +15,7 @@ pub mod manifest;
 pub mod paths;
 pub mod popzones;
 pub mod scenarios;
+pub mod search;
 pub mod space;
 pub mod timecycle;
 pub mod trains;

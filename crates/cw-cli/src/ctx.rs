@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use cw_core::RawResource;
 use cw_crypto::GtaKeys;
-use cw_rpf::{RpfManager, RpfManagerOptions, has_rsc7_header, parse_rsc7};
+use cw_rpf::{EntryRef, RpfManager, RpfManagerOptions, has_rsc7_header, parse_rsc7};
 
 /// Global command line settings.
 #[derive(Clone, Debug)]
@@ -222,24 +222,27 @@ pub fn ext_of(name: &str) -> String {
 pub fn load_input(sess: &mut Session, spec: &str) -> Result<Input> {
     let p = Path::new(spec);
     if p.is_file() {
-        let bytes = std::fs::read(p).with_context(|| format!("reading {spec}"))?;
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut i = Input::from_bytes(&name, bytes)?;
-        i.disk_path = Some(p.to_path_buf());
-        return Ok(i);
+        return load_disk_input(p);
     }
     if !sess.has_game() {
         bail!("{spec}: no such file (and no --game folder given to look it up in the archives)");
     }
     let mgr = sess.manager()?;
+    load_game_input(&mgr, spec)
+}
+
+/// Load a path inside the game archives of an open manager.
+pub fn load_game_input(mgr: &RpfManager, spec: &str) -> Result<Input> {
     let e = mgr
         .find_entry(spec)
         .ok_or_else(|| anyhow!("{spec}: not found on disk or in the game archives"))?;
+    input_from_entry(&e)
+}
+
+/// Load an archive entry (decrypted / decompressed) as an [`Input`].
+pub fn input_from_entry(e: &EntryRef) -> Result<Input> {
     if e.entry().is_directory() {
-        bail!("{spec} is a directory");
+        bail!("{} is a directory", e.path());
     }
     let payload = if e.entry().is_resource() {
         Payload::Resource(e.extract_resource().map_err(|e| anyhow!("{e}"))?)
@@ -253,6 +256,18 @@ pub fn load_input(sess: &mut Session, spec: &str) -> Result<Input> {
         disk_path: None,
         game_path: Some(e.path().to_string()),
     })
+}
+
+/// Load a file from disk.
+pub fn load_disk_input(p: &Path) -> Result<Input> {
+    let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut i = Input::from_bytes(&name, bytes)?;
+    i.disk_path = Some(p.to_path_buf());
+    Ok(i)
 }
 
 /// Find a resource with another extension next to `input` (same stem), on disk or in the game.

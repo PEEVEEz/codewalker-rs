@@ -36,10 +36,12 @@ model viewer and world viewer.
   Vehicles window with colours and liveries, Cutscene window, audio player, Audio Explorer, REL / FXC /
   YPT / YLD / MRF / GTXD / distant lights / record viewers, binary search and extract tools.
 - **CLI** (`cw-cli`): list, search, extract, convert and verify files from the command line.
+- **MCP server** (`cw-mcp`): lets AI assistants (Claude, Cursor, ...) search and inspect the game files:
+  files, models, textures (as images), archetypes, map placements, hashes and game text.
 
 ## Building
 
-Requires Rust 1.85+ (edition 2024).
+Requires Rust 1.85+ (edition 2024); `cw-mcp` needs 1.88+.
 
 ```powershell
 cargo build --release
@@ -74,6 +76,60 @@ cargo run --release -p cw-cli -- --game "C:\Program Files\Epic Games\GTAV" verif
 Other commands: `ls`, `extract`, `info`, `tex` (DDS/PNG), `model` (glTF/OBJ), `xml`, `text`, `hash`, `unhash`.
 `verify` parses every resource in the game and reports failures per file type.
 
+## MCP server
+
+`cw-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. It opens the
+game once and keeps it loaded, so an AI assistant can search and inspect files quickly. It never changes game
+files; `export_xml` only writes into the folder it is given.
+
+```powershell
+cargo build --release -p cw-mcp
+```
+
+Claude Code:
+
+```powershell
+claude mcp add codewalker -- "C:\path\to\codewalker-rs\target\release\cw-mcp.exe" --game "C:\Program Files\Epic Games\GTAV"
+```
+
+Claude Desktop / Cursor (`claude_desktop_config.json` / `.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "codewalker": {
+      "command": "C:\\path\\to\\codewalker-rs\\target\\release\\cw-mcp.exe",
+      "args": ["--game", "C:\\Program Files\\Epic Games\\GTAV", "--index"]
+    }
+  }
+}
+```
+
+Options: `--gen9` (Enhanced), `--dlc <pack>` / `--no-dlc`, `--mods`, `--index` (build the map placement index
+at startup), `--lazy` (open the game on the first call), `-v` (log to stderr).
+
+| Tool | What it does |
+|---|---|
+| `game_status` | Load state, archive / entry / archetype counts, DLC level |
+| `find_files` | Glob / substring search over every archive path, filter by extension, paged |
+| `list_dir` | Browse a directory or nested archive |
+| `file_info` | Summary of a model, texture dictionary, collision, archive, ... |
+| `meta_to_xml` | ymap / ytyp / ymt / meta / PSO / RBF to XML, in parts |
+| `export_xml` | YDR / YDD / YFT / YTD / YBN to CodeWalker XML + DDS textures (Sollumz-ready), with extra YTDs |
+| `list_textures` | Textures of a YTD or embedded in a YDR / YDD / YFT |
+| `preview_texture` | A texture as a (downscaled) PNG image the assistant can look at |
+| `find_texture` | Which YTD holds a texture, following HD and parent dictionaries |
+| `search_archetypes` | Archetypes by name substring, with ytyp, txd, size, LOD distance |
+| `archetype_info` | One archetype in full, including interior rooms / portals / entity sets |
+| `find_placements` | Every placement of an archetype in the map (and in interiors): position, heading, ymap |
+| `entities_near` | Entities around a world position, nearest first |
+| `hash` / `unhash` | joaat both ways (hex, unsigned, signed) |
+| `gxt_lookup` | In-game text by GXT label |
+
+Paths can be full archive paths (`x64c.rpf\levels\gta5\...\prop_atm_01.ydr`), bare file names
+(`prop_atm_01.ydr`, resolved the way the game would, DLC overrides included) or files on disk. The first
+`find_placements` / `entities_near` call parses every active ymap (unless started with `--index`).
+
 ## Game keys
 
 GTA V archives are encrypted. Like CodeWalker, codewalker-rs finds the AES key inside your own copy of the
@@ -94,6 +150,7 @@ game. The keys are cached after the first scan.
 | `cw-world` | game file cache, archetypes, map streaming |
 | `cw-render` | wgpu renderer |
 | `cw-cli` | command-line tool |
+| `cw-mcp` | MCP server for AI assistants |
 | `codewalker` | egui desktop app |
 
 ## Credits
