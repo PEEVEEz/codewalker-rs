@@ -29,13 +29,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --locked -p codewalker -p cw-cli
+        run: cargo build --release --locked -p codewalker -p cw-cli -p cw-mcp
       - name: Package
         shell: pwsh
         run: |
           $name = "codewalker-rs-$env:TAG-windows-x64"
           New-Item -ItemType Directory -Force $name | Out-Null
-          Copy-Item target/release/codewalker.exe, target/release/cw.exe $name
+          Copy-Item target/release/codewalker.exe, target/release/cw.exe, target/release/cw-mcp.exe $name
           Copy-Item README.md, LICENSE, NOTICE.md $name
           Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
           (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"

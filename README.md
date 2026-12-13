@@ -9,7 +9,7 @@
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey.svg)
 
-[Features](#features) · [Getting started](#getting-started) · [Command line](#command-line) · [Workspace](#workspace) · [Contributing](#contributing) · [Credits](#credits)
+[Features](#features) · [Getting started](#getting-started) · [Command line](#command-line) · [MCP server](#mcp-server) · [Workspace](#workspace) · [Contributing](#contributing) · [Credits](#credits)
 
 </div>
 
@@ -19,7 +19,8 @@ codewalker-rs reads, renders and edits the files of Grand Theft Auto V (Legacy a
 It follows CodeWalker closely: the same file formats, the same world view controls, and `.cwproj` projects that
 both tools can open. The desktop app uses [egui](https://github.com/emilk/egui) and
 [wgpu](https://wgpu.rs) instead of WinForms and DirectX 11, and every format is also available as a library
-crate and through a command-line tool.
+crate, through a command-line tool, and through an [MCP](https://modelcontextprotocol.io) server that lets AI
+assistants search and inspect the game files.
 
 > [!NOTE]
 > This project is a work in progress. Most of CodeWalker is ported, but expect rough edges and missing pieces.
@@ -75,7 +76,8 @@ crate and through a command-line tool.
 ### Download
 
 Get the latest Windows build from the [Releases](https://github.com/PEEVEEz/codewalker-rs/releases/latest) page.
-Unzip it anywhere and run `codewalker.exe`. The zip also contains `cw.exe`, the command-line tool.
+Unzip it anywhere and run `codewalker.exe`. The zip also contains `cw.exe`, the command-line tool, and
+`cw-mcp.exe`, the [MCP server](#mcp-server).
 
 ### Build from source
 
@@ -135,6 +137,64 @@ cw verify --types ydr,ytd                           # parse resources and report
 
 Run `cw <command> --help` for the options of each command.
 
+## MCP server
+
+`cw-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. It lets AI assistants such as Claude
+or Cursor search and inspect the game files: find files, read model and texture details, look at textures, look up
+archetypes, find where props are placed in the map, and export models as XML for Sollumz. It opens the game once
+and keeps it loaded, so lookups are fast.
+
+It never changes game files. `export_xml` is the only tool that writes, and only into the folder it is given.
+
+`cw-mcp.exe` is in the release zip. To build it yourself:
+
+```sh
+cargo build --release -p cw-mcp
+```
+
+Claude Code:
+
+```sh
+claude mcp add codewalker -- "C:\path\to\cw-mcp.exe" --game "C:\Program Files\Epic Games\GTAV"
+```
+
+Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "codewalker": {
+      "command": "C:\\path\\to\\cw-mcp.exe",
+      "args": ["--game", "C:\\Program Files\\Epic Games\\GTAV", "--index"]
+    }
+  }
+}
+```
+
+Options: `--gen9` for the Enhanced edition, `--dlc <pack>` or `--no-dlc`, `--mods`, `--index` to build the map
+placement index at startup, `--lazy` to open the game on the first call instead, and `-v` for logging (to stderr).
+
+| Tool | What it does |
+|---|---|
+| `game_status` | Load state, archive / entry / archetype counts, DLC level |
+| `find_files` | Glob or substring search over every archive path, filtered by extension |
+| `list_dir` | Browse a directory or nested archive |
+| `file_info` | Summary of a model, texture dictionary, collision file, archive and more |
+| `meta_to_xml` | YMAP, YTYP, YMT, `.meta`, PSO and RBF to XML, returned in parts |
+| `export_xml` | YDR, YDD, YFT, YTD or YBN to CodeWalker XML with DDS textures, ready for Sollumz |
+| `list_textures` | Textures of a YTD, or embedded in a YDR, YDD or YFT |
+| `preview_texture` | A texture as a downscaled PNG the assistant can look at |
+| `find_texture` | Which YTD holds a texture, following HD and parent dictionaries |
+| `search_archetypes` | Archetypes by name, with ytyp, texture dictionary, size and LOD distance |
+| `archetype_info` | One archetype in full, including interior rooms, portals and entity sets |
+| `find_placements` | Every placement of an archetype in the map and in interiors: position, heading, ymap |
+| `entities_near` | Entities around a world position, nearest first |
+| `hash` / `unhash` | JOAAT hashes both ways (hex, unsigned and signed) |
+| `gxt_lookup` | In-game text by GXT label |
+
+Paths can be full archive paths (`x64c.rpf\levels\gta5\...\prop_atm_01.ydr`), bare file names (`prop_atm_01.ydr`,
+resolved the way the game would, DLC overrides included) or files on disk. Long results are paged.
+
 ## Workspace
 
 The project is a Cargo workspace. Each crate can be used on its own.
@@ -150,6 +210,7 @@ The project is a Cargo workspace. Each crate can be used on its own.
 | [`cw-world`](crates/cw-world) | Game file cache, archetypes, map streaming |
 | [`cw-render`](crates/cw-render) | wgpu renderer |
 | [`cw-cli`](crates/cw-cli) | The `cw` command-line tool |
+| [`cw-mcp`](crates/cw-mcp) | MCP server for AI assistants |
 | [`codewalker`](crates/codewalker) | The egui desktop app |
 
 `data/` holds files the crates load at run time: key tables, known names and shader parameter tables.
