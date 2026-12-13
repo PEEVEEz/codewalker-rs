@@ -68,12 +68,17 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32>
 
 // The lit colour of one G-buffer sample, display encoded like the forward shaders' output.
 fn dir_shade(px: vec2<i32>, o: vec2<f32>, depth: f32, a: vec4<f32>, nn: vec4<f32>, pr: vec4<f32>) -> vec3<f32> {
-    let rel = rel_pos(px, o, depth);
-    let wp = g.camera_pos.xyz + rel;
-    let n = oct_decode(nn.xy);
-    let geo_n = oct_decode(nn.zw);
-    let view = normalize(-rel);
-    var rgb = surface_light(a.rgb, n, geo_n, wp, view, vec4<f32>(pr.x, pr.y, 1.0, 1.0), pr.z, pr.w);
+    var rgb = a.rgb;
+    if (g.params.x < 0.5 || g.params.x > 1.5) {
+        // lit (also the vertex normals view, CodeWalker lights its render modes); unlit shading
+        // shows the albedo
+        let rel = rel_pos(px, o, depth);
+        let wp = g.camera_pos.xyz + rel;
+        let n = oct_decode(nn.xy);
+        let geo_n = oct_decode(vec2<f32>(nn.w, pr.w));
+        let view = normalize(-rel);
+        rgb = surface_light(a.rgb, n, geo_n, wp, view, vec4<f32>(pr.x, pr.y, 1.0, 1.0), pr.z, nn.z);
+    }
     if (a.a > 0.5) {
         rgb = selected_tint(rgb);
     }

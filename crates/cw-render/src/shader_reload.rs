@@ -133,7 +133,7 @@ impl Renderer {
         // water, grass, lights, clouds and the material variants (`fx_new` now holds the old ones)
         self.fx.swap_shaders(&mut fx_new);
         self.rm.clear_pipelines();
-        for (blend, gbuffer) in [(false, false), (true, false), (false, true)] {
+        for (blend, gbuffer) in [(false, false), (true, false), (false, true), (true, true)] {
             self.mesh_pipeline(MeshKey {
                 blend,
                 cull: false,
@@ -146,6 +146,7 @@ impl Renderer {
         self.debug_pipeline(DebugKind::OverlayLines);
         self.debug_pipeline(DebugKind::Triangles);
         self.fx_validate_pipelines();
+        self.rm_validate_pipelines();
         let sky_pipeline = self.fullscreen_pipeline(&sky, "fs_sky", "cw sky", false);
         let grid_pipeline = self.fullscreen_pipeline(&sky, "fs_grid", "cw grid", true);
         let err = block_on(&self.device, scope.pop()).flatten();

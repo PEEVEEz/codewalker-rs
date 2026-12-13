@@ -97,6 +97,22 @@ pub struct ScenarioCluster {
     pub radius: f32,
 }
 
+/// A scenario point of an entity override (`CExtensionDefSpawnPoint`): its world position is the
+/// entity position plus the offset (`MCExtensionDefSpawnPoint.Position`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScenarioEntityPoint {
+    /// Index of the entity override.
+    pub entity: usize,
+    /// Index of the point inside the override.
+    pub point: usize,
+    /// `EntityPosition` of the override.
+    pub entity_position: Vec3,
+    /// World position (entity position + offset).
+    pub position: Vec3,
+    /// `offsetRotation` (quaternion x, y, z, w).
+    pub rotation: glam::Vec4,
+}
+
 /// A loaded scenario region.
 #[derive(Clone, Debug, Default)]
 pub struct ScenarioRegion {
@@ -114,6 +130,8 @@ pub struct ScenarioRegion {
     pub chains: Vec<Vec<u32>>,
     /// Number of entity overrides.
     pub entity_override_count: usize,
+    /// The scenario points of the entity overrides (drawn, picked and moved in the world).
+    pub entity_points: Vec<ScenarioEntityPoint>,
 }
 
 /// `hash_XXXXXXXX` / plain name / number to a hash.
@@ -250,12 +268,37 @@ impl ScenarioRegion {
                 .filter(|c| c.is_element() && c.has_tag_name("Item"))
                 .count();
             // override scenario points
-            for it in eo
+            for (ei, it) in eo
                 .children()
                 .filter(|c| c.is_element() && c.has_tag_name("Item"))
+                .enumerate()
             {
-                if let Some(sp) = child(it, "ScenarioPoints") {
-                    parse_points(sp, None, &types, &mut r.points);
+                let Some(sp) = child(it, "ScenarioPoints") else {
+                    continue;
+                };
+                parse_points(sp, None, &types, &mut r.points);
+                let entity_position = child(it, "EntityPosition").map(xyz).unwrap_or_default();
+                for (pi, p) in sp
+                    .children()
+                    .filter(|c| c.is_element() && c.has_tag_name("Item"))
+                    .enumerate()
+                {
+                    let off = child(p, "offsetPosition").map(xyz).unwrap_or_default();
+                    let rot = child(p, "offsetRotation")
+                        .map(|q| {
+                            let f = |n: &str| {
+                                q.attribute(n).and_then(|v| v.parse().ok()).unwrap_or(0.0)
+                            };
+                            glam::Vec4::new(f("x"), f("y"), f("z"), f("w"))
+                        })
+                        .unwrap_or(glam::Vec4::W);
+                    r.entity_points.push(ScenarioEntityPoint {
+                        entity: ei,
+                        point: pi,
+                        entity_position,
+                        position: entity_position + off,
+                        rotation: rot,
+                    });
                 }
             }
         }
@@ -1318,6 +1361,20 @@ impl ScenarioYmt {
         ScenarioRegion::from_xml(def, &self.to_xml())
     }
 
+    /// The cluster point behind a world point index. The world view lists the plain points
+    /// first and the points of the clusters after them ([`ScenarioRegion::points`]); returns
+    /// `(cluster, point inside the cluster)`, or `None` for a plain point or an index past the end.
+    pub fn cluster_point_index(&self, world_index: usize) -> Option<(usize, usize)> {
+        let mut rest = world_index.checked_sub(self.points.len())?;
+        for (ci, c) in self.clusters.iter().enumerate() {
+            if rest < c.points.len() {
+                return Some((ci, rest));
+            }
+            rest -= c.points.len();
+        }
+        None
+    }
+
     /// Bounding box of all points, nodes and clusters (`EditScenarioYmtPanel` "calculate
     /// extents").
     pub fn extents(&self) -> Option<(Vec3, Vec3)> {
@@ -1406,6 +1463,44 @@ mod tests {
   </Item>
  </EntityOverrides>
 </CScenarioPointRegion>"#;
+
+    #[test]
+    fn region_lists_the_points_of_entity_overrides() {
+        let r = ScenarioRegion::from_xml(ScenarioRegionDef::default(), OVERRIDE_XML).unwrap();
+        assert!(r.points.is_empty());
+        assert_eq!(r.entity_points.len(), 1);
+        let e = r.entity_points[0];
+        assert_eq!((e.entity, e.point), (0, 0));
+        assert_eq!(e.entity_position, Vec3::new(2449.8428, 3779.0476, 40.61766));
+        // the world position is the entity position plus the offset
+        assert!(
+            (e.position - e.entity_position - Vec3::new(0.012085, 0.014268, 0.100104)).length()
+                < 1e-3
+        );
+        assert!((e.rotation.z + 0.999991).abs() < 1e-6 && (e.rotation.w - 0.004185).abs() < 1e-6);
+    }
+
+    #[test]
+    fn world_point_indices_map_to_cluster_points() {
+        let mut s = ScenarioYmt::from_xml(XML).unwrap();
+        // one plain point, then the cluster point
+        assert_eq!(s.points.len(), 1);
+        assert_eq!(s.cluster_point_index(0), None);
+        assert_eq!(s.cluster_point_index(1), Some((0, 0)));
+        assert_eq!(s.cluster_point_index(2), None);
+        let extra = s.clusters[0].points[0].clone();
+        s.clusters[0].points.push(extra.clone());
+        s.clusters.push(YmtCluster {
+            points: vec![extra],
+            ..s.clusters[0].clone()
+        });
+        assert_eq!(s.cluster_point_index(2), Some((0, 1)));
+        assert_eq!(s.cluster_point_index(3), Some((1, 0)));
+        // the region built from the file lists them in the same order
+        let r = s.to_region(ScenarioRegionDef::default()).unwrap();
+        assert_eq!(r.points.len(), 4);
+        assert_eq!(r.points[3].cluster, Some(1));
+    }
 
     #[test]
     fn entity_overrides_are_typed_and_round_trip() {

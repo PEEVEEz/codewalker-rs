@@ -154,8 +154,7 @@ typed scenario entity overrides, ASCII FBX, the Asset Converter (legacy -> Gen9)
 and fixed AWC lookup, real Windows drag-out from the explorer.
 
 Left: YPT sprite preview has no textures or evolutions; cutscene audio / lights / particles; no Gen9 to
-legacy conversion and no YPT conversion (CodeWalker has neither); cluster and override scenario points
-cannot be dragged in the world; a moved LOD light's sprite updates only after a reload. None of the phase 3
+legacy conversion and no YPT conversion (CodeWalker has neither); None of the phase 3
 work has been checked by hand in the running app yet.
 
 Follow-up (B2): the remaining blurred street came from rendering, not LOD (diagnostic `world/lod_diag.rs`:
@@ -179,7 +178,11 @@ Also fixed: W / E / R while already in that mode toggle object / world space (`W
 snapping rounds like C# (`ahalf % snaprad`, negative angles towards zero); the model viewer's Lights window
 has the widget for the selected light (move / rotate / scale, `ModelForm.Widget_OnPositionChange` etc.).
 
-Not done: Shift + drag does not clone the item (`CloneItem`), no clone feature exists in the app yet.
+Shift + drag with the widget clones the selection (`CloneItem`, needs a project): entities, MLO instances, car
+generators, box occluders, LOD lights, path nodes, scenario points / nodes (also cluster and override points) and
+audio items, as one undo step through the project (`project/cloning.rs`). Not cloned: collision, navmesh, train
+nodes, grass, time cycle, interior child entities. Cluster and override scenario points can be dragged (saved via
+the cluster / override item), and a moved LOD light's sprite follows live (`World::set_light_moves`).
 
 ## Round 4 (2026-12-12): blur, widget, undo, scrolling, speed
 
@@ -253,3 +256,22 @@ G-buffer keeps more precision (RGBA16F normals / parameters instead of RGBA8).
 - **Tests:**
   - `gpu_memory::a_reference_before_the_pixels_in_the_same_model_is_not_missing`.
   - The real-data `water_shaders_in_real_drawables` now asserts that no texture is missing. It fails without the fix (`apa_ch2_04_mansion_1_hottub`).
+
+## Round 5 (2026-12-13): rendering, editing, viewers
+
+- Rendering (agent R5): deferred now draws everything CodeWalker draws into the G-buffer (decals, grass, water,
+  glass and alpha meshes blended in, back to front), so point / spot lights reach them. DiffuseSampler2 layer
+  (`c = c2.a*c2 + (1-c2.a)*c`), BasicPS alpha test (discard at alpha <= 0.33 when textured; tree LOD billboards
+  <= 0.25), render modes and unlit shading go through deferred like CodeWalker. Tests: `cw-render/tests/deferred_gbuffer.rs`.
+  Left: selected glass / decals show no highlight in deferred; spec-only / normal-only decals not drawn; grass and
+  water ignore render modes; water specular formula; vertex-colour alpha of blended decals; grass AlphaScale 7;
+  cable shaders alpha-test; opaque shadow casters skip the alpha test.
+- Editing (agent E5): Shift + drag clones (project required, one undo step; entities, MLO instances, car
+  generators, box occluders, LOD lights, path nodes, scenario points / nodes / cluster / override points, audio
+  items); cluster and override scenario points can be dragged; moved LOD light sprites update live.
+  Left: no clone for collision, navmesh, train nodes, grass, time cycle, interior child entities, ytyp / MLO items;
+  scenario overlay lines refresh after the drag; Shift + drag without a project is a plain drag (CodeWalker deselects).
+- Viewers (agent V5): cutscene audio (dat54 sounds, AWC waves mixed with CodeWalker's pan matrix, follows play /
+  seek / loop, volume). CodeWalker's cutscene lights and particles are empty methods, so neither draws them.
+  YPT preview: textured sprites (own dictionary, then `core.ypt`) and evolution sliders, beyond CodeWalker.
+- `cargo test --release --workspace`: 515 passed, 0 failed (87 real-data tests ignored). Clippy 0 warnings.

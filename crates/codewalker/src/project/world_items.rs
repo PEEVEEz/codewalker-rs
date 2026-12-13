@@ -17,7 +17,7 @@ use cw_world::scenarios::ScenarioYmt;
 use glam::Vec3;
 
 use super::cwproj::ProjectFileKind;
-use super::items::{ItemKind, ItemRef};
+use super::items::{ItemKind, ItemRef, ItemValue};
 use super::model::FileData;
 use super::undo;
 use super::{ProjectWindow, Sel, overlay, wsel};
@@ -72,9 +72,9 @@ impl ProjectWindow {
     pub(super) fn ensure_world_item_file(&mut self, item: &W) {
         match item {
             W::Audio { file, .. } => self.add_game_audio(*file),
-            W::ScenarioPoint { region, .. } | W::ScenarioNode { region, .. } => {
-                self.add_game_scenario(*region)
-            }
+            W::ScenarioPoint { region, .. }
+            | W::ScenarioEntityPoint { region, .. }
+            | W::ScenarioNode { region, .. } => self.add_game_scenario(*region),
             _ => {}
         }
     }
@@ -173,16 +173,116 @@ impl ProjectWindow {
                 true
             }
             W::WaterQuad { .. } | W::CalmingQuad { .. } | W::WaveQuad { .. } => true,
+            W::ScenarioPoint { .. } | W::ScenarioEntityPoint { .. } => {
+                self.move_scenario_extra(&ed.item, &ed.after)
+            }
             _ => false,
         }
     }
 
-    fn ymap_missing(&self, hash: u32) -> bool {
+    /// The project's scenario file for the world region `region`.
+    fn scenario_file(&self, region: u32) -> Option<super::model::FileId> {
+        self.project.as_ref()?.files.iter().find_map(|e| {
+            (e.kind == ProjectFileKind::Scenario
+                && crate::world::project_items::region_hash_for_stem(&e.stem()) == region)
+                .then_some(e.id)
+        })
+    }
+
+    /// Move a scenario point that is not one of the plain points: a point of a cluster
+    /// (`ScenarioNode.ClusterMyPoint`) or of an entity override (`ScenarioNode.EntityPoint`,
+    /// whose position is the entity position plus the offset). The scenario file joins the
+    /// project first; undo records the whole cluster / override. Returns false for a plain
+    /// point, which the normal item path moves.
+    fn move_scenario_extra(&mut self, item: &W, after: &wsel::Transform) -> bool {
+        let region = match item {
+            W::ScenarioPoint { region, .. } | W::ScenarioEntityPoint { region, .. } => *region,
+            _ => return false,
+        };
+        self.ensure_world_item_file(item);
+        let Some(file) = self.scenario_file(region) else {
+            // no file to edit: only plain points could be handled elsewhere
+            return matches!(item, W::ScenarioEntityPoint { .. });
+        };
+        let Some(p) = &mut self.project else {
+            return true;
+        };
+        let Some(y) = p.entry(file).and_then(|e| e.data.scenario()) else {
+            return true;
+        };
+        let (r, value, label) = match *item {
+            W::ScenarioPoint { point, .. } => {
+                let Some((ci, pi)) = y.cluster_point_index(point) else {
+                    return false;
+                };
+                let mut c = y.clusters[ci].clone();
+                c.points[pi].position = after.position;
+                c.points[pi].direction = after.rotation.to_euler(glam::EulerRot::ZYX).0;
+                (
+                    ItemRef {
+                        file,
+                        kind: ItemKind::ScenarioCluster,
+                        index: ci,
+                    },
+                    ItemValue::ScenarioCluster(Box::new(c)),
+                    "Move ScenarioPoint",
+                )
+            }
+            W::ScenarioEntityPoint { entity, point, .. } => {
+                let Some(e) = y.entity_overrides.get(entity) else {
+                    return true;
+                };
+                if point >= e.points.len() {
+                    return true;
+                }
+                let mut e = e.clone();
+                let q = after.rotation;
+                e.points[point].offset_position = after.position - e.position;
+                e.points[point].offset_rotation = glam::Vec4::new(q.x, q.y, q.z, q.w);
+                (
+                    ItemRef {
+                        file,
+                        kind: ItemKind::ScenarioEntity,
+                        index: entity,
+                    },
+                    ItemValue::ScenarioEntity(Box::new(e)),
+                    "Move ScenarioEntityPoint",
+                )
+            }
+            _ => return false,
+        };
+        if undo::do_set(p, &mut self.undo, label, r, value, 0.0, false) {
+            self.dirty = true;
+            self.select(Sel::Item(r));
+            // the world drove this change: do not send it back
+            self.last_proj_sel = self.sel;
+            self.status = label.into();
+        }
+        true
+    }
+
+    pub(super) fn ymap_missing(&self, hash: u32) -> bool {
         hash != 0
             && self
                 .project
                 .as_ref()
                 .is_some_and(|p| p.ymap_by_name_hash(hash).is_none())
+    }
+
+    /// The lights ymap and its distant lights parent join the project (`AddLodLightToProject`).
+    pub(super) fn ensure_lod_light_files(&mut self, child: u32) {
+        if self.ymap_missing(child) {
+            self.add_game_ymap(child);
+        }
+        let parent = self
+            .project
+            .as_ref()
+            .and_then(|p| p.ymap_by_name_hash(child))
+            .and_then(|e| e.data.ymap())
+            .map_or(0, |y| y.cmap_data.parent);
+        if self.ymap_missing(parent) {
+            self.add_game_ymap(parent);
+        }
     }
 
     /// `YmapLODLight.SetPosition`: the position lives in the distant lights ymap (the parent of
@@ -268,6 +368,173 @@ impl ProjectWindow {
 mod tests {
     use super::*;
     use cw_meta::meta::{ExtensionRef, MetaDataBlock};
+
+    const SCENARIO: &str = r#"<?xml version="1.0"?><CScenarioPointRegion>
+ <Points><MyPoints itemType="CScenarioPoint"><Item>
+   <iType value="0"/><vPositionAndDirection x="1" y="2" z="3" w="0.5"/></Item></MyPoints></Points>
+ <Clusters itemType="CScenarioPointCluster"><Item><Points><MyPoints><Item>
+   <iType value="0"/><vPositionAndDirection x="10" y="10" z="10" w="1"/></Item><Item>
+   <iType value="0"/><vPositionAndDirection x="20" y="20" z="20" w="2"/></Item></MyPoints></Points>
+  <ClusterSphere><centerAndRadius x="15" y="15" z="15" w="9"/></ClusterSphere></Item></Clusters>
+ <EntityOverrides itemType="CScenarioEntityOverride"><Item>
+   <EntityPosition x="100" y="200" z="300" />
+   <EntityType>prop_chair</EntityType>
+   <ScenarioPoints itemType="CExtensionDefSpawnPoint"><Item>
+     <name /><offsetPosition x="1" y="2" z="3" /><offsetRotation x="0" y="0" z="0" w="1" />
+   </Item></ScenarioPoints>
+   <EntityMayNotAlwaysExist value="false" /><SpecificallyPreventArtPoints value="false" />
+ </Item></EntityOverrides>
+</CScenarioPointRegion>"#;
+
+    fn window_with_scenario() -> (ProjectWindow, super::super::model::FileId, u32) {
+        let mut w = ProjectWindow::default();
+        let mut p = super::super::model::Project::new();
+        let y = ScenarioYmt::from_xml(SCENARIO).unwrap();
+        let id = p
+            .add_entry(
+                ProjectFileKind::Scenario,
+                "alta.ymt".into(),
+                std::path::PathBuf::new(),
+                FileData::Scenario(Box::new(y)),
+            )
+            .unwrap();
+        w.project = Some(p);
+        (
+            w,
+            id,
+            crate::world::project_items::region_hash_for_stem("alta"),
+        )
+    }
+
+    fn edit(item: W, pos: Vec3, rot: glam::Quat) -> wsel::TransformEdit {
+        let t = wsel::Transform {
+            position: pos,
+            rotation: rot,
+            scale: Vec3::ONE,
+        };
+        wsel::TransformEdit {
+            item,
+            ymap: None,
+            before: t,
+            after: t,
+            finished: true,
+        }
+    }
+
+    #[test]
+    fn cluster_points_move_through_the_project_with_undo() {
+        let (mut w, id, region) = window_with_scenario();
+        // world index 0 is the plain point, 1 and 2 the cluster points
+        let item = W::ScenarioPoint { region, point: 2 };
+        let ed = edit(
+            item,
+            Vec3::new(5.0, 6.0, 7.0),
+            glam::Quat::from_rotation_z(0.75),
+        );
+        assert!(w.apply_extra_world_edit(&ed));
+        let y = w
+            .project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .scenario()
+            .unwrap();
+        assert_eq!(y.clusters[0].points[1].position, Vec3::new(5.0, 6.0, 7.0));
+        assert!((y.clusters[0].points[1].direction - 0.75).abs() < 1e-5);
+        // the other points stay
+        assert_eq!(y.clusters[0].points[0].position, Vec3::splat(10.0));
+        assert_eq!(y.points[0].position, Vec3::new(1.0, 2.0, 3.0));
+        assert!(w.project.as_ref().unwrap().entry(id).unwrap().has_changed);
+        assert_eq!(w.undo.undo_label(), Some("Move ScenarioPoint"));
+        // a region built from the project file has the point there
+        let mut yy = y.clone();
+        let r = yy
+            .to_region(cw_world::scenarios::ScenarioRegionDef::default())
+            .unwrap();
+        assert_eq!(r.points[2].position, Vec3::new(5.0, 6.0, 7.0));
+
+        w.undo_redo(false);
+        let y = w
+            .project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .scenario()
+            .unwrap();
+        assert_eq!(y.clusters[0].points[1].position, Vec3::splat(20.0));
+        w.undo_redo(true);
+        let y = w
+            .project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .scenario()
+            .unwrap();
+        assert_eq!(y.clusters[0].points[1].position, Vec3::new(5.0, 6.0, 7.0));
+    }
+
+    #[test]
+    fn plain_points_are_left_to_the_item_path() {
+        let (mut w, _, region) = window_with_scenario();
+        let ed = edit(
+            W::ScenarioPoint { region, point: 0 },
+            Vec3::ONE,
+            glam::Quat::IDENTITY,
+        );
+        assert!(!w.apply_extra_world_edit(&ed));
+        assert!(w.undo.undo_label().is_none());
+    }
+
+    #[test]
+    fn entity_override_points_move_relative_to_their_entity() {
+        let (mut w, id, region) = window_with_scenario();
+        let item = W::ScenarioEntityPoint {
+            region,
+            entity: 0,
+            point: 0,
+        };
+        let q = glam::Quat::from_rotation_z(1.0);
+        let ed = edit(item, Vec3::new(110.0, 205.0, 310.0), q);
+        assert!(w.apply_extra_world_edit(&ed));
+        let y = w
+            .project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .scenario()
+            .unwrap();
+        let p = &y.entity_overrides[0].points[0];
+        assert_eq!(p.offset_position, Vec3::new(10.0, 5.0, 10.0));
+        assert!((p.offset_rotation.z - q.z).abs() < 1e-6);
+        // the entity itself did not move
+        assert_eq!(
+            y.entity_overrides[0].position,
+            Vec3::new(100.0, 200.0, 300.0)
+        );
+        assert_eq!(w.undo.undo_label(), Some("Move ScenarioEntityPoint"));
+        w.undo_redo(false);
+        let y = w
+            .project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .scenario()
+            .unwrap();
+        assert_eq!(
+            y.entity_overrides[0].points[0].offset_position,
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+    }
 
     #[test]
     fn region_file_names_use_the_last_path_component() {

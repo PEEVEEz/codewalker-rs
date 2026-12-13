@@ -2,6 +2,7 @@
 //! (`DeleteGrassPanel`) and the world overlay built from the project files.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use cw_core::{JenkIndex, joaat_lower};
 use cw_meta::YmapFile;
@@ -302,6 +303,10 @@ pub fn build_overlay(
                 }
                 for pos in &y.distant_lod_light_positions {
                     add_cross(&mut o.lines, *pos, 0.5, LIGHT_COLOUR);
+                }
+                if !y.distant_lod_light_positions.is_empty() {
+                    o.lod_light_positions
+                        .insert(hash, Arc::new(y.distant_lod_light_positions.clone()));
                 }
             }
             FileData::Ynd(y) => {

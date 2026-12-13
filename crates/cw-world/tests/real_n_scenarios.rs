@@ -113,3 +113,58 @@ fn real_scenario_edit_round_trip() {
     assert_eq!(re.points.len(), n_points + 1);
     eprintln!("edited scenario written to {}", p.display());
 }
+
+/// The world lists the cluster points and the points of entity overrides of the real regions the
+/// way the project model has them, so that the world view can move them through the project.
+#[test]
+#[ignore = "needs GTA_FOLDER"]
+fn real_regions_list_cluster_and_entity_override_points_like_the_project_model() {
+    let Some(rpf) = rpf() else {
+        eprintln!("GTA_FOLDER not set");
+        return;
+    };
+    let (mut with_clusters, mut with_overrides, mut checked) = (0, 0, 0);
+    for e in rpf.iter_entries() {
+        let path = e.path().to_ascii_lowercase();
+        if !path.contains("levels\\gta5\\scenario\\") || !path.ends_with(".ymt") {
+            continue;
+        }
+        let Ok(bytes) = e.extract_raw() else { continue };
+        let Some(xml) = cw_world::scenarios::meta_file_to_xml(&bytes) else {
+            continue;
+        };
+        let Some(r) = ScenarioRegion::from_xml(ScenarioRegionDef::default(), &xml) else {
+            continue;
+        };
+        let Ok(y) = ScenarioYmt::from_xml(&xml) else {
+            continue;
+        };
+        let cluster_points: usize = y.clusters.iter().map(|c| c.points.len()).sum();
+        let override_points: usize = y.entity_overrides.iter().map(|o| o.points.len()).sum();
+        // plain points first, then the cluster points in order: the world index maps back
+        assert_eq!(r.points.len(), y.points.len() + cluster_points, "{path}");
+        assert_eq!(r.entity_points.len(), override_points, "{path}");
+        for (i, p) in r.points.iter().enumerate().skip(y.points.len()) {
+            let (ci, pi) = y.cluster_point_index(i).expect("cluster point");
+            assert_eq!(y.clusters[ci].points[pi].position, p.position, "{path} {i}");
+            assert_eq!(p.cluster, Some(ci), "{path} {i}");
+        }
+        assert!(y.cluster_point_index(r.points.len()).is_none());
+        for ep in &r.entity_points {
+            let o = &y.entity_overrides[ep.entity];
+            let q = &o.points[ep.point];
+            assert_eq!(ep.entity_position, o.position, "{path}");
+            assert!(
+                (ep.position - (o.position + q.offset_position)).length() < 1e-3,
+                "{path}"
+            );
+        }
+        with_clusters += (cluster_points > 0) as usize;
+        with_overrides += (override_points > 0) as usize;
+        checked += 1;
+    }
+    eprintln!(
+        "{checked} regions, {with_clusters} with cluster points, {with_overrides} with override points"
+    );
+    assert!(checked > 0 && with_clusters > 0 && with_overrides > 0);
+}

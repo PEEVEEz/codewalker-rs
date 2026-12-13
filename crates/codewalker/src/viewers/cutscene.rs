@@ -6,7 +6,12 @@
 //! cutscene map of [`cw_resource::clip::ClipDictionary`] resolves the clip of an object by its
 //! streaming name. Peds are placed with the root motion and animated: the clip of the current cut
 //! is evaluated on the ped skeleton ([`SkeletonPose`], with the ped's face expression) and skins
-//! the component drawables on the GPU. Audio playback is not implemented.
+//! the component drawables on the GPU. The soundtrack of the audio object is mixed from the
+//! cutscene's `dat54` streaming sound ([`super::cutscene_audio`]) and plays on the shared audio
+//! engine from the playback time, restarting on seeks and loops, as CodeWalker's form does.
+//! CodeWalker has no handling for the light and particle effect objects and events of a cutscene
+//! (the `EnableLight` / `EnableParticleEffect` event handlers are empty), so they are listed with
+//! the other objects and events but not drawn.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,6 +26,8 @@ use cw_resource::pose::SkeletonPose;
 use cw_rpf::{EntryRef, RpfManager};
 use glam::{Mat4, Quat, Vec3};
 
+use super::audio::engine;
+use super::cutscene_audio::{AudioDb, CutAudio};
 use super::gamedata::{
     Part, best_entry, bytes_to_xml, convert_parts, frame, load_model, ytd_named,
 };
@@ -54,6 +61,8 @@ pub struct FrameState {
     pub subtitle: Option<(String, f32)>,
     /// Latest ped variation per `(object, component)`: `(drawable, texture)`.
     pub variations: HashMap<(i32, i32), (i32, i32)>,
+    /// Audio object chosen by the last `LoadAudio` event (`Cutscene.SoundPlayer`).
+    pub audio: Option<i32>,
 }
 
 /// Replay the load / play events and concat data of `cf` up to `time`.
@@ -75,6 +84,11 @@ pub fn replay(cf: &CutsceneFile2, time: f32) -> FrameState {
                 if let Some(a) = args {
                     s.position = a.offset;
                     s.rotation = Quat::from_axis_angle(Vec3::Z, a.rotation * DEG2RAD);
+                }
+            }
+            4 => {
+                if let Some(o) = e.object_id {
+                    s.audio = Some(o);
                 }
             }
             6 => {
@@ -230,6 +244,8 @@ pub struct LoadedCutscene {
     pub path: String,
     /// Objects by id order.
     pub objects: Vec<SceneObj>,
+    /// Soundtrack of each audio object (by object id), or why it could not be loaded.
+    pub audio: HashMap<i32, Result<CutAudio, String>>,
     /// Cutscene clip maps per camera cut (index = `-N.ycd`).
     pub maps: Vec<Option<HashMap<u32, Arc<Clip>>>>,
     /// Dictionaries found.
@@ -371,10 +387,24 @@ pub fn load_cutscene(
             part_poses,
         });
     }
+    // InitAudio of the audio objects
+    let mut audio = HashMap::new();
+    let audio_objects: Vec<&SceneObj> = objects
+        .iter()
+        .filter(|o| o.obj.kind == CutObjectKind::Audio)
+        .collect();
+    if !audio_objects.is_empty() {
+        let db = AudioDb::load(mgr);
+        for so in audio_objects {
+            let name = so.obj.name_text.to_ascii_lowercase();
+            audio.insert(so.obj.object_id, db.load_audio(&name, so.obj.offset));
+        }
+    }
     Ok(LoadedCutscene {
         path: entry.path().to_string(),
         cut,
         objects,
+        audio,
         maps,
         ycds_found,
         errors,
@@ -660,6 +690,22 @@ pub struct CutsceneViewer {
     last_update: Option<f64>,
     cam_pose: Option<(Vec3, Quat)>,
     show_objects: bool,
+    /// Play the soundtrack (`EnableAudio`).
+    audio_on: bool,
+    /// Volume 0..1.
+    volume: f32,
+    /// The soundtrack that is playing.
+    audio_run: Option<AudioRun>,
+}
+
+/// A soundtrack started on the audio engine.
+struct AudioRun {
+    /// Audio object id.
+    obj: i32,
+    /// Engine clip id.
+    id: u64,
+    /// Playback time the audio is in sync with.
+    pos: f32,
 }
 
 impl CutsceneViewer {
@@ -706,7 +752,57 @@ impl CutsceneViewer {
             last_update: None,
             cam_pose: None,
             show_objects: true,
+            audio_on: true,
+            volume: 1.0,
+            audio_run: None,
         }
+    }
+
+    /// `StopAudio`.
+    fn stop_audio(&mut self) {
+        if let Some(run) = self.audio_run.take()
+            && engine().snapshot().id == run.id
+        {
+            engine().stop();
+        }
+    }
+
+    /// Keep the soundtrack in step with the playback (`PlayAudio` / `StopAudio` of the form):
+    /// started at `fOffset + time` when playing starts or the audio object changes, restarted
+    /// when the time jumps (a seek or the loop), stopped when paused.
+    fn sync_audio(&mut self, dt: f32) {
+        let track = if self.playing && self.audio_on {
+            self.cs.as_ref().and_then(|cs| {
+                let id = self.frame.audio?;
+                match cs.audio.get(&id)? {
+                    Ok(a) => Some((id, a.clone())),
+                    Err(_) => None,
+                }
+            })
+        } else {
+            None
+        };
+        let Some((id, a)) = track else {
+            self.stop_audio();
+            return;
+        };
+        if let Some(run) = &mut self.audio_run
+            && run.obj == id
+        {
+            run.pos += dt;
+            if (self.time - run.pos).abs() < 0.3 {
+                return;
+            }
+        }
+        self.stop_audio();
+        let e = engine();
+        e.set_volume(self.volume);
+        let eid = e.play(a.clip.clone(), (a.offset + self.time).max(0.0));
+        self.audio_run = Some(AudioRun {
+            obj: id,
+            id: eid,
+            pos: self.time,
+        });
     }
 
     fn free(&mut self, renderer: Option<&mut Renderer>) {
@@ -722,6 +818,7 @@ impl CutsceneViewer {
                 }
             }
         }
+        self.stop_audio();
         self.cs = None;
         self.var_jobs.clear();
     }
@@ -826,10 +923,12 @@ impl CutsceneViewer {
         }
         // playback
         let now = ctx.input(|i| i.time);
+        let mut audio_dt = 0.0;
         if self.playing
             && let Some(cs) = &self.cs
         {
             let dt = self.last_update.map(|l| (now - l) as f32).unwrap_or(0.0);
+            audio_dt = dt;
             let dur = cs.cut.cutscene.total_duration;
             self.time += dt;
             if self.time > dur {
@@ -893,6 +992,7 @@ impl CutsceneViewer {
                 ));
             }
         }
+        self.sync_audio(audio_dt);
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
@@ -1025,6 +1125,21 @@ impl CutsceneViewer {
                 if let Some(e) = &i.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
                 }
+                match cs.audio.get(&o.object_id) {
+                    Some(Ok(a)) => {
+                        ui.label(format!(
+                            "sound {}: {} waves, {:.1}s, offset {:.2}s",
+                            a.sound,
+                            a.streams,
+                            a.duration(),
+                            a.offset
+                        ));
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
+                    None => {}
+                }
             }
         });
         if let Some(t) = seek {
@@ -1042,6 +1157,7 @@ impl CutsceneViewer {
         };
         let cf = &cs.cut.cutscene;
         let dur = cf.total_duration.max(0.001);
+        let mut audio_stop = false;
         super::toolbar_scroll(ui, "cut_timeline_toolbar", |ui| {
             ui.horizontal(|ui| {
                 if ui
@@ -1059,8 +1175,31 @@ impl CutsceneViewer {
                 ui.checkbox(&mut self.animate_camera, "Animate camera");
                 ui.checkbox(&mut self.subtitles, "Subtitles");
                 ui.checkbox(&mut self.show_objects, "Models");
+                let has_audio = cs.audio.values().any(|a| a.is_ok());
+                ui.add_enabled_ui(has_audio, |ui| {
+                    if ui
+                        .checkbox(&mut self.audio_on, "Audio")
+                        .on_disabled_hover_text("This cutscene has no soundtrack.")
+                        .changed()
+                        && !self.audio_on
+                    {
+                        audio_stop = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.volume, 0.0..=1.0)
+                                .show_value(false)
+                                .text("Volume"),
+                        )
+                        .changed()
+                        && self.audio_run.is_some()
+                    {
+                        engine().set_volume(self.volume);
+                    }
+                });
             })
         });
+
         let mut t = self.time;
         ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(40.0);
         if ui
@@ -1114,6 +1253,9 @@ impl CutsceneViewer {
             self.seek(((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * dur);
         }
         resp.on_hover_text("Camera cuts (orange) and events");
+        if audio_stop {
+            self.stop_audio();
+        }
     }
 }
 
@@ -1315,6 +1457,111 @@ mod tests {
             ..Default::default()
         };
         RpfManager::init(&game, &opts).ok()
+    }
+
+    /// Real cutscenes: the audio objects find their `dat54` streaming sound and mix into a
+    /// stereo soundtrack; light and particle objects / events are present in the files (CodeWalker
+    /// does not act on them). `LoadAudio` events pick the audio object of a frame.
+    #[test]
+    #[ignore = "needs the game"]
+    fn real_cutscene_audio_lights_particles() {
+        use cw_formats::cut::CutObjectKind as K;
+        let Some(mgr) = manager() else {
+            eprintln!("no game; skipping");
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        let db = AudioDb::load(&mgr);
+        eprintln!(
+            "audio db: {} sounds in {:?}",
+            db.sound_count(),
+            t0.elapsed()
+        );
+        assert!(db.sound_count() > 10_000);
+        let (mut cuts, mut audio_objs, mut found, mut picked) = (0, 0, 0, 0);
+        let (mut lights, mut ptfx, mut light_events, mut ptfx_events) = (0, 0, 0, 0);
+        let mut mixed: Vec<(String, CutAudio)> = Vec::new();
+        for e in mgr.iter_entries() {
+            if !e.entry().name_lower.ends_with(".cut") || e.entry().is_directory() {
+                continue;
+            }
+            let Ok(xml) = super::super::gamedata::entry_xml(&e) else {
+                continue;
+            };
+            let Ok(cut) = CutFile::from_xml(e.name(), &xml) else {
+                continue;
+            };
+            cuts += 1;
+            let cf = &cut.cutscene;
+            lights += cf
+                .objects
+                .iter()
+                .filter(|o| matches!(o.kind, K::Light | K::AnimatedLight))
+                .count();
+            ptfx += cf
+                .objects
+                .iter()
+                .filter(|o| matches!(o.kind, K::ParticleEffect | K::AnimatedParticleEffect))
+                .count();
+            for ev in cf.load_events.iter().chain(cf.events.iter()) {
+                match ev.event_id {
+                    74 | 75 => light_events += 1,
+                    8 | 24 | 25 => ptfx_events += 1,
+                    _ => {}
+                }
+            }
+            let audio_ids: Vec<&CutObject> =
+                cf.objects.iter().filter(|o| o.kind == K::Audio).collect();
+            audio_objs += audio_ids.len();
+            // the last LoadAudio event of the whole cutscene names one of the audio objects
+            if let Some(id) = replay(cf, cf.total_duration).audio {
+                assert!(
+                    audio_ids.iter().any(|o| o.object_id == id),
+                    "{}: LoadAudio object {id} is an audio object",
+                    e.name()
+                );
+                picked += 1;
+            }
+            for o in audio_ids {
+                if db.find_sound(&o.name_text).is_some() {
+                    found += 1;
+                    if mixed.len() < 3 && !mixed.iter().any(|(n, _)| *n == o.name_text) {
+                        match db.load_audio(&o.name_text, o.offset) {
+                            Ok(a) => mixed.push((o.name_text.clone(), a)),
+                            Err(err) => eprintln!("{}: {err}", e.name()),
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{cuts} cutscenes: {audio_objs} audio objects ({found} with a sound, {picked} cutscenes pick one by LoadAudio), \
+             {lights} light objects, {light_events} light events, {ptfx} particle objects, {ptfx_events} particle events"
+        );
+        for (n, a) in &mixed {
+            eprintln!(
+                "{n}: sound {} {} waves {:.1}s offset {}",
+                a.sound,
+                a.streams,
+                a.duration(),
+                a.offset
+            );
+            assert!(a.streams >= 1 && a.clip.channels == 2 && a.duration() > 1.0);
+            assert!(
+                a.clip.samples.iter().any(|s| s.abs() > 0.01),
+                "{n} is not silent"
+            );
+        }
+        assert!(
+            cuts > 100 && audio_objs > 50 && found > 20,
+            "audio objects find their sounds"
+        );
+        assert!(!mixed.is_empty(), "a soundtrack is mixed");
+        assert!(picked > 0);
+        assert!(
+            lights > 0 && ptfx > 0,
+            "light and particle objects exist in the files"
+        );
     }
 
     /// Real cutscenes: props / vehicles with a skeleton and a clip get animated bone poses that

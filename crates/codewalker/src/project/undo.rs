@@ -46,6 +46,38 @@ pub enum Change {
 }
 
 impl Change {
+    /// The change that undoes this one.
+    pub fn inverse(&self) -> Change {
+        match self {
+            Change::Set {
+                item,
+                before,
+                after,
+            } => Change::Set {
+                item: *item,
+                before: after.clone(),
+                after: before.clone(),
+            },
+            Change::Insert { item, value } => Change::Remove {
+                item: *item,
+                value: value.clone(),
+            },
+            Change::Remove { item, value } => Change::Insert {
+                item: *item,
+                value: value.clone(),
+            },
+            Change::File {
+                file,
+                before,
+                after,
+            } => Change::File {
+                file: *file,
+                before: after.clone(),
+                after: before.clone(),
+            },
+        }
+    }
+
     fn item(&self) -> Option<ItemRef> {
         match self {
             Change::Set { item, .. } | Change::Insert { item, .. } => Some(*item),
@@ -250,6 +282,35 @@ fn merge_into(top: &mut UndoStep, step: &UndoStep) -> bool {
         }
     }
     true
+}
+
+/// Apply `changes` in order and record them as one step (the world view's undo / redo of a clone
+/// runs the changes of the clone, or their inverses, so the project's own history stays valid).
+/// Returns the files that changed.
+pub fn do_changes(
+    p: &mut Project,
+    undo: &mut UndoStack,
+    label: &str,
+    changes: Vec<Change>,
+) -> Vec<FileId> {
+    let mut files = Vec::new();
+    for c in &changes {
+        if let Some(f) = apply(p, c, true)
+            && !files.contains(&f)
+        {
+            files.push(f);
+        }
+    }
+    for f in &files {
+        p.set_changed(*f);
+    }
+    undo.push(UndoStep {
+        label: label.to_string(),
+        changes,
+        merge_key: None,
+        time: 0.0,
+    });
+    files
 }
 
 /// Apply an insert and record it.

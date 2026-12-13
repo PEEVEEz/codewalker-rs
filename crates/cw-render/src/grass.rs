@@ -57,6 +57,8 @@ struct GpuBatch {
 /// GPU state of the grass pass.
 pub struct GrassRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// Deferred shading: the blades into the G-buffer (`fs_gbuffer`).
+    pipeline_gbuffer: wgpu::RenderPipeline,
     batches: HashMap<u64, GpuBatch>,
     visible: Vec<u64>,
     /// Instances drawn in the last frame.
@@ -89,50 +91,57 @@ impl GrassRenderer {
         const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
             4 => Float32x3, 5 => Float32, 6 => Unorm8x4, 7 => Snorm8x4, 8 => Float32x2
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cw grass"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(mesh_vertex),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<GrassInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &ATTRS,
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: SAMPLES,
-                mask: !0,
-                alpha_to_coverage_enabled: true,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let colour = [Some(wgpu::ColorTargetState {
+            format: COLOR_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::COLOR,
+        })];
+        let gbuffer = crate::renderer::deferred::gbuffer_coverage_targets();
+        let make = |entry: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("cw grass"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(mesh_vertex.clone()),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<GrassInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &ATTRS,
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: true,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make("fs_main", &colour);
+        let pipeline_gbuffer = make("fs_gbuffer", &gbuffer);
         Self {
             pipeline,
+            pipeline_gbuffer,
             batches: HashMap::new(),
             visible: Vec::new(),
             instances_drawn: 0,
@@ -186,10 +195,16 @@ impl GrassRenderer {
     /// Take the pipeline of `fresh` (built from the current WGSL sources, "Reload shaders").
     pub(crate) fn swap_shaders(&mut self, fresh: &mut GrassRenderer) {
         std::mem::swap(&mut self.pipeline, &mut fresh.pipeline);
+        std::mem::swap(&mut self.pipeline_gbuffer, &mut fresh.pipeline_gbuffer);
     }
 
     pub(crate) fn pipeline(&self) -> &wgpu::RenderPipeline {
         &self.pipeline
+    }
+
+    /// The G-buffer pipeline (deferred shading).
+    pub(crate) fn pipeline_gbuffer(&self) -> &wgpu::RenderPipeline {
+        &self.pipeline_gbuffer
     }
 
     /// `(instance buffer, count, model)` of the visible batches.

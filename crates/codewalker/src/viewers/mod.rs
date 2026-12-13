@@ -7,6 +7,7 @@
 pub mod anim;
 pub mod audio;
 pub mod cutscene;
+pub mod cutscene_audio;
 pub mod distant_lights;
 pub mod fxc;
 pub mod gamedata;
@@ -146,7 +147,7 @@ pub fn build_for_file(
         ViewMode::Fxc => Box::new(fxc::FxcViewer::new(&file)?),
         ViewMode::Yvr => Box::new(records::RecordsViewer::yvr(&file)?),
         ViewMode::Ywr => Box::new(records::RecordsViewer::ywr(&file)?),
-        ViewMode::Ypt => Box::new(particles::ParticlesViewer::new(&file)?),
+        ViewMode::Ypt => Box::new(particles::ParticlesViewer::new(&file, ocx)?),
         ViewMode::Yld => Box::new(yld::YldViewer::new(&file)?),
         ViewMode::Mrf => Box::new(mrf::MrfViewer::new(&file)?),
         ViewMode::Gtxd => Box::new(gtxd::GtxdViewer::new(&file)?),

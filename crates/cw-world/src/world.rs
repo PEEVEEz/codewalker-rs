@@ -161,6 +161,67 @@ pub struct World {
     groups: GroupMap,
     view: Option<ViewOverride>,
     view_children: Option<views::ChildMap>,
+    lights: LightOverrides,
+}
+
+/// Moved LOD lights (see [`World::set_light_moves`]).
+#[derive(Default)]
+struct LightOverrides {
+    /// Positions of the distant lights of a project ymap, by ymap name hash.
+    project: HashMap<u32, Arc<Vec<Vec3>>>,
+    /// Moves made in the world: `(lodlights ymap hash, light index)` to position.
+    moves: HashMap<(u32, usize), Vec3>,
+    /// Patched copies of the distant lights ymaps, by ymap name hash.
+    patched: HashMap<u32, Patched>,
+    /// Changes with every rebuild, see [`World::loaded_ymaps`].
+    rev: u32,
+}
+
+/// A distant lights ymap with other light positions.
+struct Patched {
+    source: Arc<YmapFile>,
+    file: Arc<YmapFile>,
+}
+
+/// Copies of the distant lights ymaps among `ymaps` with the positions of the project (whole
+/// position lists, used when they have as many lights as the ymap) and the moved lights
+/// (`YmapLODLight.SetPosition`: the position lives in the parent of the lights ymap).
+pub fn patch_light_positions(
+    ymaps: &[(u32, Arc<YmapFile>)],
+    project: &HashMap<u32, Arc<Vec<Vec3>>>,
+    moves: &HashMap<(u32, usize), Vec3>,
+) -> HashMap<u32, Arc<YmapFile>> {
+    let find = |h: u32| ymaps.iter().find(|(x, _)| *x == h).map(|(_, f)| f);
+    let mut out: HashMap<u32, YmapFile> = HashMap::new();
+    for (h, pos) in project {
+        if let Some(f) = find(*h)
+            && f.distant_lod_light_positions.len() == pos.len()
+            && f.distant_lod_light_positions != **pos
+        {
+            let mut c = (**f).clone();
+            c.distant_lod_light_positions = (**pos).clone();
+            out.insert(*h, c);
+        }
+    }
+    for ((child, index), v) in moves {
+        let Some(parent) = find(*child).map(|c| c.cmap_data.parent) else {
+            continue;
+        };
+        let Some(f) = find(parent) else { continue };
+        if *index >= f.distant_lod_light_positions.len() {
+            continue;
+        }
+        let current = out
+            .get(&parent)
+            .map_or(f.distant_lod_light_positions[*index], |c| {
+                c.distant_lod_light_positions[*index]
+            });
+        if current != *v {
+            let c = out.entry(parent).or_insert_with(|| (**f).clone());
+            c.distant_lod_light_positions[*index] = *v;
+        }
+    }
+    out.into_iter().map(|(h, f)| (h, Arc::new(f))).collect()
 }
 
 /// `Space.IsYmapAvailable`: the hour mask and weather list of the manifest map data groups of a
@@ -247,6 +308,7 @@ impl World {
             groups: GroupMap::new(),
             view: None,
             view_children: None,
+            lights: LightOverrides::default(),
         };
         w.reset_index();
         w
@@ -298,12 +360,83 @@ impl World {
         &self.store
     }
 
-    /// Ymaps currently part of the world: name hash and file.
+    /// Ymaps currently part of the world: name hash and file. The distant lights ymaps of moved
+    /// LOD lights come with their new positions ([`Self::set_light_moves`]); while there are
+    /// any, one empty ymap with a changing name hash is listed as well, so that a consumer that
+    /// rebuilds from the set of ymaps (the light sprites) notices every change.
     pub fn loaded_ymaps(&self) -> Vec<(u32, Arc<YmapFile>)> {
-        self.slots
+        let mut v: Vec<(u32, Arc<YmapFile>)> = self
+            .slots
+            .iter()
+            .map(|s| {
+                let file = match self.lights.patched.get(&s.hash) {
+                    Some(p) if Arc::ptr_eq(&p.source, &s.file) => p.file.clone(),
+                    _ => s.file.clone(),
+                };
+                (s.hash, file)
+            })
+            .collect();
+        if !self.lights.patched.is_empty() {
+            v.push((
+                0x4C4F_4400u32.wrapping_add(self.lights.rev),
+                Arc::new(YmapFile::default()),
+            ));
+        }
+        v
+    }
+
+    /// Move LOD lights: `project` has the distant light positions of the project's ymaps (by
+    /// ymap name hash), `moves` the lights moved in the world (`(lodlights ymap hash, light
+    /// index)` to position). [`Self::loaded_ymaps`] then returns the distant lights ymaps with
+    /// these positions, which moves the light sprites and the LOD light overlay without a reload.
+    /// Cheap to call every frame; nothing happens when the input did not change.
+    pub fn set_light_moves(
+        &mut self,
+        project: HashMap<u32, Arc<Vec<Vec3>>>,
+        moves: HashMap<(u32, usize), Vec3>,
+    ) {
+        let same_project = project.len() == self.lights.project.len()
+            && project.iter().all(|(h, a)| {
+                self.lights
+                    .project
+                    .get(h)
+                    .is_some_and(|b| Arc::ptr_eq(a, b) || **a == **b)
+            });
+        if same_project && moves == self.lights.moves {
+            return;
+        }
+        self.lights.project = project;
+        self.lights.moves = moves;
+        self.rebuild_light_patches();
+    }
+
+    fn rebuild_light_patches(&mut self) {
+        if self.lights.project.is_empty() && self.lights.moves.is_empty() {
+            self.lights.patched.clear();
+            return;
+        }
+        let ymaps: Vec<(u32, Arc<YmapFile>)> = self
+            .slots
             .iter()
             .map(|s| (s.hash, s.file.clone()))
-            .collect()
+            .collect();
+        let out = patch_light_positions(&ymaps, &self.lights.project, &self.lights.moves);
+        let changed = out.len() != self.lights.patched.len()
+            || out.iter().any(|(h, f)| {
+                self.lights.patched.get(h).is_none_or(|p| {
+                    p.file.distant_lod_light_positions != f.distant_lod_light_positions
+                })
+            });
+        self.lights.patched = out
+            .into_iter()
+            .filter_map(|(h, file)| {
+                let source = ymaps.iter().find(|(x, _)| *x == h)?.1.clone();
+                Some((h, Patched { source, file }))
+            })
+            .collect();
+        if changed {
+            self.lights.rev = self.lights.rev.wrapping_add(1);
+        }
     }
 
     /// The LOD arena of the loaded ymaps.
@@ -355,6 +488,7 @@ impl World {
                 Ok(tree) => {
                     let b = self.building.take().expect("build");
                     self.slots = b.slots;
+                    self.rebuild_light_patches();
                     // freeing ~30k nodes takes a while too
                     let old = std::mem::replace(&mut self.tree, tree);
                     std::thread::spawn(move || drop(old));
@@ -376,6 +510,7 @@ impl World {
             self.building = None;
             self.tree = build_tree(&slots, &self.index);
             self.slots = slots;
+            self.rebuild_light_patches();
             return;
         }
         // one build at a time: a newer set waits until the running one is done
@@ -693,5 +828,69 @@ impl World {
                     && b.max.z >= bmin.z
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    fn distant(positions: &[Vec3]) -> Arc<YmapFile> {
+        Arc::new(YmapFile {
+            distant_lod_light_positions: positions.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    fn lights(parent: u32, n: usize) -> Arc<YmapFile> {
+        let mut y = YmapFile::default();
+        y.cmap_data.parent = parent;
+        y.lod_light_directions = vec![Vec3::Z; n];
+        Arc::new(y)
+    }
+
+    #[test]
+    fn moved_lights_patch_the_distant_lights_ymap() {
+        let parent = distant(&[Vec3::ZERO, Vec3::X, Vec3::Y]);
+        let ymaps = vec![(10, parent.clone()), (20, lights(10, 3))];
+        let moves: HashMap<(u32, usize), Vec3> =
+            [((20, 1), Vec3::new(5.0, 6.0, 7.0))].into_iter().collect();
+        let out = patch_light_positions(&ymaps, &HashMap::new(), &moves);
+        assert_eq!(out.len(), 1);
+        let p = &out[&10];
+        assert_eq!(
+            p.distant_lod_light_positions,
+            vec![Vec3::ZERO, Vec3::new(5.0, 6.0, 7.0), Vec3::Y]
+        );
+        // the original is untouched
+        assert_eq!(parent.distant_lod_light_positions[1], Vec3::X);
+        // a move onto the same place, an unknown ymap and an index past the end change nothing
+        let none: HashMap<(u32, usize), Vec3> = [
+            ((20, 0), Vec3::ZERO),
+            ((99, 0), Vec3::ONE),
+            ((20, 7), Vec3::ONE),
+        ]
+        .into_iter()
+        .collect();
+        assert!(patch_light_positions(&ymaps, &HashMap::new(), &none).is_empty());
+    }
+
+    #[test]
+    fn project_positions_replace_the_game_ones_when_the_counts_match() {
+        let ymaps = vec![(10, distant(&[Vec3::ZERO, Vec3::X]))];
+        let proj: HashMap<u32, Arc<Vec<Vec3>>> = [
+            (10, Arc::new(vec![Vec3::ONE, Vec3::X])),
+            (11, Arc::new(vec![Vec3::ONE])),
+        ]
+        .into_iter()
+        .collect();
+        let out = patch_light_positions(&ymaps, &proj, &HashMap::new());
+        assert_eq!(out[&10].distant_lod_light_positions[0], Vec3::ONE);
+        // a move wins over the project
+        let moves: HashMap<(u32, usize), Vec3> = HashMap::new();
+        assert_eq!(patch_light_positions(&ymaps, &proj, &moves).len(), 1);
+        let bad: HashMap<u32, Arc<Vec<Vec3>>> =
+            [(10, Arc::new(vec![Vec3::ONE]))].into_iter().collect();
+        assert!(patch_light_positions(&ymaps, &bad, &moves).is_empty());
     }
 }

@@ -206,6 +206,9 @@ pub struct WaterRenderer {
     supports_bc: bool,
     pub(crate) module: wgpu::ShaderModule,
     pipeline: wgpu::RenderPipeline,
+    /// The water quads blended into the deferred G-buffer (`fs_gbuffer`, depth written like
+    /// CodeWalker's water quads).
+    pipeline_gbuffer: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     /// Pipeline layout of the drawable water meshes: globals, the water group, the mesh material
     /// (group 2 of `water_geom.wgsl`) and the per mesh water group.
@@ -213,7 +216,7 @@ pub struct WaterRenderer {
     mesh_layout: wgpu::BindGroupLayout,
     /// Pipelines of the drawable water meshes, by `(overlay, wireframe)`; built on demand by
     /// `fx_glue.rs`.
-    pub(crate) geom_pipelines: HashMap<(bool, bool), wgpu::RenderPipeline>,
+    pub(crate) geom_pipelines: HashMap<(bool, bool, bool), wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     ubuf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -387,6 +390,35 @@ impl WaterRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let gbuffer_targets = crate::renderer::deferred::gbuffer_blend_targets();
+        let pipeline_gbuffer = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cw water gbuffer"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<WaterVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &ATTRS,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                depth_write_enabled: Some(true),
+                ..depth_no_write()
+            }),
+            multisample: msaa(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_gbuffer"),
+                compilation_options: Default::default(),
+                targets: &gbuffer_targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         // `texsampler`: wrap, trilinear
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cw water sampler"),
@@ -424,6 +456,7 @@ impl WaterRenderer {
             supports_bc,
             module,
             pipeline,
+            pipeline_gbuffer,
             layout,
             geom_layout,
             mesh_layout,
@@ -447,6 +480,7 @@ impl WaterRenderer {
     pub(crate) fn swap_shaders(&mut self, fresh: &mut WaterRenderer) {
         std::mem::swap(&mut self.module, &mut fresh.module);
         std::mem::swap(&mut self.pipeline, &mut fresh.pipeline);
+        std::mem::swap(&mut self.pipeline_gbuffer, &mut fresh.pipeline_gbuffer);
         self.geom_pipelines.clear();
     }
 
@@ -520,8 +554,9 @@ impl WaterRenderer {
     }
 
     /// Does a drawable water mesh pipeline for this key exist?
-    pub(crate) fn has_geom_pipeline(&self, overlay: bool, wireframe: bool) -> bool {
-        self.geom_pipelines.contains_key(&(overlay, wireframe))
+    pub(crate) fn has_geom_pipeline(&self, overlay: bool, wireframe: bool, gbuffer: bool) -> bool {
+        self.geom_pipelines
+            .contains_key(&(overlay, wireframe, gbuffer))
     }
 
     /// The group 1 bind group (water globals, bump and fog textures) of the drawable meshes.
@@ -607,8 +642,17 @@ impl WaterRenderer {
 
     /// Record the draw. Group 0 (globals) must be bound; group 1 is set here.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
+        self.draw_with(pass, &self.pipeline)
+    }
+
+    /// Record the draw into the deferred G-buffer (see [`WaterRenderer::draw`]).
+    pub(crate) fn draw_gbuffer(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
+        self.draw_with(pass, &self.pipeline_gbuffer)
+    }
+
+    fn draw_with(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) -> u32 {
         let Some(buf) = &self.vbuf else { return 0 };
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(1, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, buf.slice(..));
         pass.draw(0..self.count, 0..1);

@@ -35,6 +35,7 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
     @location(3) tint: vec4<f32>,
     @location(4) height: f32,
+    @location(5) colour: vec4<f32>,
 }
 
 fn hash12(p: vec2<f32>) -> f32 {
@@ -81,7 +82,36 @@ fn vs_main(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.tint = in.icolour;
     out.height = h;
+    out.colour = in.colour;
     return out;
+}
+
+// Deferred shading: the blades into the G-buffer with alpha to coverage (CodeWalker draws its
+// instanced grass into the G-buffer with alpha to coverage too), lit by the light passes like
+// every surface: the blade's vertex colour is its ambient occlusion (BasicPS Colour0), the
+// instance colour and occlusion tint the albedo as in fs_main. The vertex normals view shows the
+// blade normal.
+@fragment
+fn fs_gbuffer(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
+    let d = textureSample(diffuse_tex, samp, in.uv);
+    var base = d;
+    if (g.params.z < 0.5) {
+        base = vec4<f32>(0.35, 0.5, 0.2, 1.0);
+    }
+    let geo = normalize(in.normal);
+    var n = geo;
+    if (!front) {
+        n = -n;
+    }
+    let ao = mix(0.55, 1.0, in.tint.a) * mix(0.75, 1.0, clamp(in.height, 0.0, 1.0));
+    var rgb = base.rgb * mtl.tint.rgb * in.tint.rgb * ao;
+    if (g.params.x > 1.5) {
+        rgb = normals_colour(geo);
+    }
+    var o = gbuffer_out(rgb, n, n, in.colour, 0.0, 0.0, 0.0);
+    // the coverage (the albedo alpha is not written, see gbuffer_coverage_targets)
+    o.albedo.a = base.a * mtl.tint.a;
+    return o;
 }
 
 @fragment

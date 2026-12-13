@@ -100,8 +100,14 @@ fn g_perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, tn: vec3<f32>) -> vec3<f
     return normalize(t * invmax * tn.x + b * invmax * tn.y + n * tn.z);
 }
 
-@fragment
-fn fs_geom(in: GOut) -> @location(0) vec4<f32> {
+// Colour, alpha and normal of a drawable water fragment (WaterPS without the lighting).
+struct GeomSurface {
+    c: vec4<f32>,
+    norm: vec3<f32>,
+    alpha: f32,
+}
+
+fn geom_surface(in: GOut) -> GeomSurface {
     // all texture reads happen in uniform control flow
     let fogtc0 = clamp((in.world_pos.xy - wg.fog.xy) * wg.fog.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     let fog = textureSample(water_fog, water_samp, vec2<f32>(fogtc0.x, 1.0 - fogtc0.y));
@@ -134,19 +140,43 @@ fn fs_geom(in: GOut) -> @location(0) vec4<f32> {
         norm = g_perturb(norm, in.world_pos, in.uv, tn);
     }
 
-    let incident = normalize(in.world_pos - g.camera_pos.xyz);
-    let refl = normalize(reflect(incident, norm));
-    let light_dir = g.sun_dir.xyz;
-    let specb = clamp(dot(refl, light_dir), 0.0, 1.0);
-    let specp = max(exp(specb * 10.0) - 1.0, 0.0);
-    let spec = g.sun_color.rgb * (0.00006 * specp * wg.ripple.w);
-
     var alpha = c.a;
     if (gv.mode.x == 1u) {
         alpha = alpha * in.colour.g;
     } else if (gv.mode.x == 2u) {
         alpha = alpha * c.r * in.colour.r;
     }
+    var s: GeomSurface;
+    s.c = c;
+    s.norm = norm;
+    s.alpha = alpha;
+    return s;
+}
+
+// Deferred shading (CodeWalker WaterPS_Deferred): blended into the G-buffer like the water quads
+// (fs_gbuffer of water.wgsl).
+@fragment
+fn fs_geom_gbuffer(in: GOut) -> GBufferOut {
+    let s = geom_surface(in);
+    var rgb = s.c.rgb;
+    if (g.params.x > 1.5) {
+        rgb = s.norm * 0.5 + vec3<f32>(0.5);
+    }
+    return gbuffer_blend(rgb, s.norm, vec4<f32>(1.0, 0.0, 0.0, 1.0), wg.ripple.w, 0.0, s.alpha);
+}
+
+@fragment
+fn fs_geom(in: GOut) -> @location(0) vec4<f32> {
+    let s = geom_surface(in);
+    let c = s.c;
+    let norm = s.norm;
+    let alpha = s.alpha;
+    let incident = normalize(in.world_pos - g.camera_pos.xyz);
+    let refl = normalize(reflect(incident, norm));
+    let light_dir = g.sun_dir.xyz;
+    let specb = clamp(dot(refl, light_dir), 0.0, 1.0);
+    let specp = max(exp(specb * 10.0) - 1.0, 0.0);
+    let spec = g.sun_color.rgb * (0.00006 * specp * wg.ripple.w);
 
     // FullLighting without vertex colour ambient: ambient + light * N.L * shadow
     var lf = clamp(dot(norm, light_dir), 0.0, 1.0);

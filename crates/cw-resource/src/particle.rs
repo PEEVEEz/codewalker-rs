@@ -644,7 +644,64 @@ impl ResRead for ParticleRule {
     }
 }
 
-/// Evolution names and keyframe counts (`ParticleEvolutionList`).
+/// One evolution's keyframes of an evolved property (`ParticleEvolvedKeyframes`).
+#[derive(Clone, Debug, Default)]
+pub struct EvolvedKeyframes {
+    /// Index of the evolution (into the effect rule's evolution names).
+    pub evolution_id: i32,
+    /// This is the LOD evolution (driven by the camera distance).
+    pub is_lod_evolution: bool,
+    /// Keyframes over the same time axis as the base property (`time.x` is the life ratio).
+    pub keyframes: Vec<KeyframeValue>,
+}
+
+impl ResRead for EvolvedKeyframes {
+    fn read(c: &mut ResCursor<'_>) -> Result<Self> {
+        let list: ListHeader = c.read()?;
+        c.skip(16);
+        let evolution_id = c.i32()?;
+        let is_lod_evolution = c.u8()? != 0;
+        c.skip(3 + 8);
+        Ok(Self {
+            evolution_id,
+            is_lod_evolution,
+            keyframes: list.items(&c.r).context("evolved keyframes")?,
+        })
+    }
+}
+
+/// A keyframe property changed by evolutions (`ParticleEvolvedKeyframeProps`).
+#[derive(Clone, Debug, Default)]
+pub struct EvolvedProp {
+    /// Hash of the keyframe property name (`ptxu_Size:m_whdMinKFP` and so on).
+    pub name_hash: u32,
+    /// Blend mode (0 = add, 1 = multiply, as the game's `ptxEvolvedKeyframeProp` modes).
+    pub blend_mode: u32,
+    /// Keyframes per evolution.
+    pub evolved: Vec<EvolvedKeyframes>,
+}
+
+impl EvolvedProp {
+    /// Readable property name.
+    pub fn name(&self) -> String {
+        keyframe_prop_name(self.name_hash)
+    }
+}
+
+impl ResRead for EvolvedProp {
+    fn read(c: &mut ResCursor<'_>) -> Result<Self> {
+        let list: ListHeader = c.read()?;
+        let name_hash = c.u32()?;
+        let blend_mode = c.u32()?;
+        Ok(Self {
+            name_hash,
+            blend_mode,
+            evolved: list.items(&c.r).context("evolved props")?,
+        })
+    }
+}
+
+/// Evolution names and the keyframe properties they change (`ParticleEvolutionList`).
 #[derive(Clone, Debug, Default)]
 pub struct EvolutionList {
     /// Evolution names.
@@ -653,6 +710,8 @@ pub struct EvolutionList {
     pub evolved_keyframe_props: usize,
     /// Number of evolved keyframe property map entries.
     pub evolved_keyframe_prop_map: usize,
+    /// The evolved keyframe properties.
+    pub props: Vec<EvolvedProp>,
 }
 
 impl ResRead for EvolutionList {
@@ -667,10 +726,12 @@ impl ResRead for EvolutionList {
             let p = r.u64s(evo.ptr + (i * 24) as u64, 1)?;
             evolutions.push(r.string_at(p.first().copied().unwrap_or(0))?);
         }
+        let prop_list = props.items(&r).context("evolved key props")?;
         Ok(Self {
             evolutions,
             evolved_keyframe_props: props.len(),
             evolved_keyframe_prop_map: map.len(),
+            props: prop_list,
         })
     }
 }
@@ -1193,6 +1254,51 @@ pub fn eval_keyframes(k: &KeyframeProp, t: f32) -> Vec4 {
     last.value
 }
 
+/// Evaluate `k` at `t` with the evolutions of `evo` applied (`ptxEvolvedKeyframeProp`). Evolution
+/// `i` has the value `values[i]` (0..1); the LOD evolution takes `lod`. Blend mode 0 adds each
+/// evolved curve scaled by its evolution value, any other mode blends from the base curve towards
+/// the evolved curve by that value. An evolution at 0 leaves the base value. CodeWalker only
+/// reads and shows this data; the blend is an approximation of the game's.
+pub fn eval_evolved(
+    k: &KeyframeProp,
+    t: f32,
+    evo: Option<&EvolutionList>,
+    values: &[f32],
+    lod: f32,
+) -> Vec4 {
+    let mut v = eval_keyframes(k, t);
+    let Some(p) = evo.and_then(|e| e.props.iter().find(|p| p.name_hash == k.name_hash)) else {
+        return v;
+    };
+    for ek in &p.evolved {
+        let w = if ek.is_lod_evolution {
+            lod
+        } else {
+            values
+                .get(ek.evolution_id.max(0) as usize)
+                .copied()
+                .unwrap_or(0.0)
+        }
+        .clamp(0.0, 1.0);
+        if w <= 0.0 || ek.keyframes.is_empty() {
+            continue;
+        }
+        let e = eval_keyframes(
+            &KeyframeProp {
+                values: ek.keyframes.clone(),
+                ..Default::default()
+            },
+            t,
+        );
+        v = if p.blend_mode == 0 {
+            v + e * w
+        } else {
+            v.lerp(e, w)
+        };
+    }
+    v
+}
+
 /// Keyframe property of a behaviour (or of any slice of behaviours) by its name hash.
 fn find_kfp(behaviours: &[Behaviour], hash: u32) -> Option<&KeyframeProp> {
     behaviours
@@ -1212,6 +1318,8 @@ struct SimParticle {
     rnd: f32,
     /// Particle rule index.
     rule: usize,
+    /// Index of the event emitter that spawned it (for the evolutions that apply to it).
+    event: usize,
     size_scalar: f32,
 }
 
@@ -1245,7 +1353,7 @@ impl Rng {
 /// A simple CPU simulation of an effect rule for previews: each event emitter spawns particles
 /// from its creation domain at the emitter rule's spawn rate; particles move with the target
 /// direction and speed, the acceleration and dampening behaviours, and take size and colour from
-/// the size and colour behaviours over their life. It approximates the game (no evolutions,
+/// the size and colour behaviours over their life. It approximates the game (evolutions are blended by [`eval_evolved`]; no
 /// collisions, wind, noise or matrix weights).
 #[derive(Clone, Debug)]
 pub struct ParticleSim {
@@ -1253,7 +1361,30 @@ pub struct ParticleSim {
     accum: Vec<f32>,
     /// Effect time in seconds.
     pub time: f32,
+    /// Value (0..1) of each evolution of the effect, by the index in the effect's evolution
+    /// names ([`evolution_names`]). Missing entries count as 0.
+    pub evolutions: Vec<f32>,
+    /// Value (0..1) of the LOD evolution (the game derives it from the camera distance between
+    /// the effect's LOD evolution distances).
+    pub lod_evolution: f32,
     rng: Rng,
+}
+
+/// Names of the evolutions of an effect: its own list, else the first event emitter list with
+/// names.
+pub fn evolution_names(effect: &EffectRule) -> Vec<String> {
+    effect
+        .evolution_list
+        .iter()
+        .chain(
+            effect
+                .event_emitters
+                .iter()
+                .filter_map(|e| e.evolution_list.as_ref()),
+        )
+        .find(|l| !l.evolutions.is_empty())
+        .map(|l| l.evolutions.clone())
+        .unwrap_or_default()
 }
 
 /// Cap on live particles in the preview.
@@ -1272,6 +1403,8 @@ impl ParticleSim {
             particles: Vec::new(),
             accum: Vec::new(),
             time: 0.0,
+            evolutions: Vec::new(),
+            lod_evolution: 0.0,
             rng: Rng(0x1234_5678),
         }
     }
@@ -1343,6 +1476,8 @@ impl ParticleSim {
         if self.accum.len() != effect.event_emitters.len() {
             self.accum = vec![0.0; effect.event_emitters.len()];
         }
+        let evo_values = self.evolutions.clone();
+        let lod_value = self.lod_evolution;
         let ratio_global = (self.time / duration).fract();
         for (ei, ev) in effect.event_emitters.iter().enumerate() {
             if ev.event_type != 0 || ratio_global < ev.start_ratio || ratio_global > ev.end_ratio {
@@ -1360,10 +1495,11 @@ impl ParticleSim {
             };
             let span = (ev.end_ratio - ev.start_ratio).max(1e-4);
             let local = ((ratio_global - ev.start_ratio) / span).clamp(0.0, 1.0);
+            let (evo, vals, lod) = (ev.evolution_list.as_ref(), &evo_values[..], lod_value);
             let kf = |i: usize, t: f32| {
                 er.keyframe_props
                     .get(i)
-                    .map_or(Vec4::ZERO, |k| eval_keyframes(k, t))
+                    .map_or(Vec4::ZERO, |k| eval_evolved(k, t, evo, vals, lod))
             };
             let rate = kf(0, local).x.max(0.0);
             self.accum[ei] += rate * dt;
@@ -1390,6 +1526,7 @@ impl ParticleSim {
                     life,
                     rnd,
                     rule: ri,
+                    event: ei,
                     size_scalar: kf(5, local).x.clamp(0.01, 100.0),
                 });
             }
@@ -1399,11 +1536,18 @@ impl ParticleSim {
             // one-shot effect finished spawning: let live particles die, keep time bounded
             self.time = duration * effect.num_loops as f32;
         }
+        let (vals, lod) = (&self.evolutions[..], self.lod_evolution);
         for p in &mut self.particles {
             let rule = &list.particle_rules[p.rule];
             let ratio = (p.age / p.life).clamp(0.0, 1.0);
             let beh = &rule.all_behaviours;
-            let acc = |name: u32| find_kfp(beh, name).map(|k| eval_keyframes(k, ratio).truncate());
+            let evo = effect
+                .event_emitters
+                .get(p.event)
+                .and_then(|e| e.evolution_list.as_ref());
+            let acc = |name: u32| {
+                find_kfp(beh, name).map(|k| eval_evolved(k, ratio, evo, vals, lod).truncate())
+            };
             let a = match (acc(0x30e327d4), acc(0x412a554c)) {
                 (Some(lo), Some(hi)) => lo.lerp(hi, p.rnd),
                 (Some(v), None) | (None, Some(v)) => v,
@@ -1423,19 +1567,23 @@ impl ParticleSim {
     }
 
     /// Billboards for the live particles.
-    pub fn sprites(&self, list: &ParticleEffectsList) -> Vec<SimSprite> {
+    pub fn sprites(&self, list: &ParticleEffectsList, effect: &EffectRule) -> Vec<SimSprite> {
+        let (vals, lod) = (&self.evolutions[..], self.lod_evolution);
         self.particles
             .iter()
             .map(|p| {
                 let rule = &list.particle_rules[p.rule];
                 let ratio = (p.age / p.life).clamp(0.0, 1.0);
                 let beh = &rule.all_behaviours;
+                let evo = effect
+                    .event_emitters
+                    .get(p.event)
+                    .and_then(|e| e.evolution_list.as_ref());
+                let ev = |k: &KeyframeProp| eval_evolved(k, ratio, evo, vals, lod);
                 let pick = |lo: u32, hi: u32| -> Option<Vec4> {
                     match (find_kfp(beh, lo), find_kfp(beh, hi)) {
-                        (Some(a), Some(b)) => {
-                            Some(eval_keyframes(a, ratio).lerp(eval_keyframes(b, ratio), p.rnd))
-                        }
-                        (Some(a), None) | (None, Some(a)) => Some(eval_keyframes(a, ratio)),
+                        (Some(a), Some(b)) => Some(ev(a).lerp(ev(b), p.rnd)),
+                        (Some(a), None) | (None, Some(a)) => Some(ev(a)),
                         _ => None,
                     }
                 };
@@ -1482,6 +1630,44 @@ mod sim_tests {
         assert_eq!(eval_keyframes(&KeyframeProp::default(), 0.5), Vec4::ZERO);
     }
 
+    fn evo_list(mode: u32, id: i32, lod: bool) -> EvolutionList {
+        EvolutionList {
+            evolutions: vec!["speed".into()],
+            props: vec![EvolvedProp {
+                name_hash: 7,
+                blend_mode: mode,
+                evolved: vec![EvolvedKeyframes {
+                    evolution_id: id,
+                    is_lod_evolution: lod,
+                    keyframes: vec![KeyframeValue {
+                        time: Vec4::ZERO,
+                        value: Vec4::splat(5.0),
+                    }],
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn evolutions_blend_and_add() {
+        let k = kfp(7, &[(0.0, 1.0)]);
+        let other = kfp(8, &[(0.0, 1.0)]);
+        let blend = evo_list(1, 0, false);
+        let add = evo_list(0, 0, false);
+        // evolution at 0 leaves the base value
+        assert_eq!(eval_evolved(&k, 0.0, Some(&blend), &[0.0], 0.0).x, 1.0);
+        assert!((eval_evolved(&k, 0.0, Some(&blend), &[0.5], 0.0).x - 3.0).abs() < 1e-5);
+        assert!((eval_evolved(&k, 0.0, Some(&add), &[0.5], 0.0).x - 3.5).abs() < 1e-5);
+        // other properties and missing lists are untouched
+        assert_eq!(eval_evolved(&other, 0.0, Some(&blend), &[1.0], 0.0).x, 1.0);
+        assert_eq!(eval_evolved(&k, 0.0, None, &[1.0], 0.0).x, 1.0);
+        // the LOD evolution takes the LOD value, not the list
+        let lod = evo_list(1, 0, true);
+        assert_eq!(eval_evolved(&k, 0.0, Some(&lod), &[1.0], 0.0).x, 1.0);
+        assert_eq!(eval_evolved(&k, 0.0, Some(&lod), &[0.0], 1.0).x, 5.0);
+    }
+
     #[test]
     fn simulation_spawns_and_expires() {
         let mut list = ParticleEffectsList::default();
@@ -1521,7 +1707,7 @@ mod sim_tests {
             sim.step(&list, &eff, 0.05);
         }
         assert!(sim.len() > 10, "{}", sim.len());
-        let sp = sim.sprites(&list);
+        let sp = sim.sprites(&list, &eff);
         assert_eq!(sp.len(), sim.len());
         assert!(sp[0].pos.z > 0.0);
     }

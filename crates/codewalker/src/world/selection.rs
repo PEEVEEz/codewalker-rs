@@ -230,6 +230,15 @@ pub enum ItemRef {
         /// Point index.
         point: usize,
     },
+    /// A scenario point of an entity override (`MCExtensionDefSpawnPoint`).
+    ScenarioEntityPoint {
+        /// Region name hash.
+        region: u32,
+        /// Index of the entity override.
+        entity: usize,
+        /// Index of the point inside the override.
+        point: usize,
+    },
     /// A scenario chaining node.
     ScenarioNode {
         /// Region name hash.
@@ -863,6 +872,16 @@ fn pick_scenario(c: &PickCtx) -> Option<Hit> {
                     p.position,
                 )
             })
+            .chain(r.entity_points.iter().map(|e| {
+                (
+                    ItemRef::ScenarioEntityPoint {
+                        region: rh,
+                        entity: e.entity,
+                        point: e.point,
+                    },
+                    e.position,
+                )
+            }))
             .chain(r.nodes.iter().enumerate().map(|(i, n)| {
                 (
                     ItemRef::ScenarioNode {
@@ -2029,6 +2048,55 @@ pub fn describe(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
                 )],
             })
         }
+        ItemRef::ScenarioEntityPoint {
+            region,
+            entity,
+            point,
+        } => {
+            let reg = d
+                .frame
+                .scenario_regions
+                .iter()
+                .find(|r| region_hash(&r.def.name) == *region)?;
+            let e = reg
+                .entity_points
+                .iter()
+                .find(|e| e.entity == *entity && e.point == *point)?;
+            let q = Quat::from_xyzw(e.rotation.x, e.rotation.y, e.rotation.z, e.rotation.w);
+            let tr = d.edits.get(item).copied().unwrap_or(Transform {
+                position: e.position,
+                rotation: if q.length_squared() > 1e-6 {
+                    q.normalize()
+                } else {
+                    Quat::IDENTITY
+                },
+                scale: Vec3::ONE,
+            });
+            Some(SelectedItem {
+                item: item.clone(),
+                name: format!("Entity point {entity}.{point} ({})", reg.name()),
+                transform: tr,
+                caps: Caps {
+                    translate: true,
+                    rotate: true,
+                    scale: false,
+                },
+                local_box: Some((Vec3::splat(-0.3), Vec3::splat(0.3))),
+                outline: vec![],
+                sphere: (tr.position, 1.0),
+                sections: vec![sec(
+                    "Scenario Entity Point",
+                    vec![
+                        r("Region", reg.name().to_string()),
+                        r("Entity override", entity.to_string()),
+                        r("Point", point.to_string()),
+                        r("Entity position", f3(e.entity_position)),
+                        r("Position", f3(tr.position)),
+                        r("Offset", f3(tr.position - e.entity_position)),
+                    ],
+                )],
+            })
+        }
         ItemRef::ScenarioNode { region, node } => {
             let reg = d
                 .frame
@@ -2419,7 +2487,22 @@ struct DragState {
     start: Vec<(ItemRef, Transform)>,
     pivot: Transform,
     last: Vec<(ItemRef, Transform)>,
+    /// Shift + drag: the project is still creating the copies, the drag moves nothing until the
+    /// copies are selected (`WorldForm.CloneItem` selects the new item before the drag goes on).
+    clone_pending: bool,
 }
+
+/// What the project has to do for the undo / redo of a clone made in the world view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneOp {
+    /// Remove the copies of the clone with this id again.
+    Undo(u64),
+    /// Create them again.
+    Redo(u64),
+}
+
+/// Frames a clone may take before the drag is given up.
+const CLONE_WAIT_FRAMES: u32 = 240;
 
 /// Selection, hover, widget and edits of the world view.
 /// One world undo step (`EntityPositionUndoStep`, `MultiRotationUndoStep`, ...): the transforms
@@ -2430,6 +2513,8 @@ pub struct WorldUndoStep {
     pub label: String,
     /// (item, before, after).
     pub items: Vec<(ItemRef, Transform, Transform)>,
+    /// The step is a clone: the id the project knows its copies by, and their references.
+    pub clone: Option<(u64, Vec<ItemRef>)>,
 }
 
 pub struct SelectionState {
@@ -2461,6 +2546,14 @@ pub struct SelectionState {
     pub info_tab: usize,
     /// Position snapping of the widget (`SnapMode`, `SnapGridSize`).
     pub snap: super::snap::Snap,
+    /// Items to clone (Shift + drag), taken by the project window.
+    clone_requests: Vec<Vec<ItemRef>>,
+    /// Message for the user from a refused clone.
+    clone_message: Option<String>,
+    /// Undo / redo of clones for the project window.
+    clone_ops: Vec<CloneOp>,
+    /// Frames the running clone has been waiting.
+    clone_wait: u32,
 }
 
 impl Default for SelectionState {
@@ -2485,6 +2578,10 @@ impl Default for SelectionState {
             requested: None,
             info_tab: 0,
             snap: Default::default(),
+            clone_requests: Vec::new(),
+            clone_message: None,
+            clone_ops: Vec::new(),
+            clone_wait: 0,
         }
     }
 }
@@ -2543,9 +2640,10 @@ pub struct FrameInput<'a> {
     pub primary_down: bool,
     /// Ctrl held (multi select).
     pub ctrl: bool,
-    /// Shift held.
-    #[allow(dead_code)] // kept for parity/state; not read yet
+    /// Shift held (Shift + drag with the widget clones the selection).
     pub shift: bool,
+    /// The project window exists, so items can be cloned (`ProjectForm != null`).
+    pub clone_enabled: bool,
     /// The world.
     pub world: &'a World,
     /// The cache.
@@ -2657,6 +2755,15 @@ impl SelectionState {
             material_name: fi.material_name,
         };
         let items: Vec<SelectedItem> = refs.iter().filter_map(|r| describe(r, &d)).collect();
+        if self.clone_pending() {
+            // the copies of a Shift + drag: wait until all of them are there, then the drag goes
+            // on with them (the widget stays under the mouse)
+            if items.len() == refs.len() && !items.is_empty() {
+                self.sel.items = items;
+                self.retarget_clone_drag();
+            }
+            return;
+        }
         self.sel.items = items;
         self.sync_widget();
     }
@@ -2703,6 +2810,17 @@ impl SelectionState {
             self.undo.pop()
         };
         let Some(step) = step else { return false };
+        if let Some((id, refs)) = &step.clone {
+            if redo {
+                self.clone_ops.push(CloneOp::Redo(*id));
+            } else {
+                self.clone_ops.push(CloneOp::Undo(*id));
+                for r in refs {
+                    self.edits.remove(r);
+                }
+                self.sel.items.retain(|i| !refs.contains(&i.item));
+            }
+        }
         for (item, before, after) in &step.items {
             let t = if redo { *after } else { *before };
             let prev = if redo { *before } else { *after };
@@ -2798,9 +2916,21 @@ impl SelectionState {
     /// Run hover, click selection and the widget for one frame, and add highlights to the scene.
     pub fn frame(&mut self, fi: &FrameInput, scene: &mut Scene) {
         self.tri_cache.begin_frame(6);
+        if self.clone_pending() {
+            self.clone_wait += 1;
+            if self.clone_wait > CLONE_WAIT_FRAMES {
+                self.clone_failed("Clone: the copy did not appear");
+            }
+        }
         if let Some((refs, tries)) = self.requested.take() {
+            let waiting_for_clone = self.clone_pending();
             self.select_refs(&refs, fi);
-            if self.sel.is_empty() && tries < 180 {
+            let unresolved = if waiting_for_clone {
+                self.clone_pending()
+            } else {
+                self.sel.is_empty()
+            };
+            if unresolved && tries < 180 {
                 self.requested = Some((refs, tries + 1));
             }
         }
@@ -2823,8 +2953,14 @@ impl SelectionState {
                     // hover test, then start dragging on mouse down over a handle
                     self.widget.update(&view);
                     if fi.primary_pressed && fi.hovered && self.widget.is_under_mouse() {
-                        self.begin_drag();
-                        self.widget.set_dragging(true);
+                        // `WorldForm_MouseDown`: Shift clones the item before the drag goes on
+                        let clone = fi.shift && fi.clone_enabled;
+                        if !clone || self.begin_clone() {
+                            if !clone {
+                                self.begin_drag();
+                            }
+                            self.widget.set_dragging(true);
+                        }
                     }
                 }
                 if self.widget.is_dragging() {
@@ -2952,10 +3088,113 @@ impl SelectionState {
                 rotation: self.widget.rotation,
                 scale: self.widget.scale,
             },
+            clone_pending: false,
         });
     }
 
+    /// Shift + drag on the widget (`WorldForm.CloneItem`): the project creates copies of the
+    /// selected items, the copies get selected and the drag goes on with them. Returns false when
+    /// the drag must not start (several path nodes).
+    fn begin_clone(&mut self) -> bool {
+        let refs = self.sel.refs();
+        if refs.len() > 1 && matches!(refs[0], ItemRef::PathNode { .. }) {
+            self.clone_message = Some("You cannot clone multiple path nodes at once".into());
+            return false;
+        }
+        let items: Vec<ItemRef> = refs.into_iter().filter(can_clone).collect();
+        self.begin_drag();
+        if items.is_empty() {
+            // `SelectedItem.CanCopyPaste` is false: a plain drag
+            return true;
+        }
+        if let Some(d) = &mut self.drag {
+            d.clone_pending = true;
+        }
+        self.clone_wait = 0;
+        self.clone_requests.push(items);
+        true
+    }
+
+    /// A clone is waiting for its copies.
+    pub fn clone_pending(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.clone_pending)
+    }
+
+    /// The copies are selected: the drag goes on with them.
+    fn retarget_clone_drag(&mut self) {
+        let start: Vec<(ItemRef, Transform)> = self
+            .sel
+            .items
+            .iter()
+            .map(|i| (i.item.clone(), i.transform))
+            .collect();
+        if let Some(d) = &mut self.drag {
+            d.last = start.clone();
+            d.start = start;
+            d.clone_pending = false;
+        }
+    }
+
+    /// Give up a clone: the drag ends, nothing moves.
+    pub fn clone_failed(&mut self, message: &str) {
+        self.clone_message = Some(message.to_string());
+        if self.clone_pending() {
+            self.drag = None;
+            self.widget.set_dragging(false);
+        }
+        self.requested = None;
+    }
+
+    /// The project made the copies (`items` are their references, selected next): one world undo
+    /// step ("Clone") that removes them again.
+    pub fn clone_created(&mut self, id: u64, label: &str, items: Vec<ItemRef>) {
+        self.redo.clear();
+        self.undo.push(WorldUndoStep {
+            label: label.to_string(),
+            items: Vec::new(),
+            clone: Some((id, items.clone())),
+        });
+        self.request_select(items);
+    }
+
+    /// Items waiting to be cloned (the project window creates the copies).
+    pub fn take_clone_request(&mut self) -> Option<Vec<ItemRef>> {
+        if self.clone_requests.is_empty() {
+            None
+        } else {
+            Some(self.clone_requests.remove(0))
+        }
+    }
+
+    /// A message of a refused clone.
+    pub fn take_clone_message(&mut self) -> Option<String> {
+        self.clone_message.take()
+    }
+
+    /// Undo / redo of clones for the project window.
+    pub fn take_clone_ops(&mut self) -> Vec<CloneOp> {
+        std::mem::take(&mut self.clone_ops)
+    }
+
+    /// The indices of project items changed: forget the view's stale per-item transforms, but
+    /// keep the selection and the drag of a clone that is waiting for its copies.
+    pub fn reset_after_structure_change(&mut self) {
+        if self.clone_pending() {
+            self.edits.clear();
+            self.pending.clear();
+            self.tri_cache.clear();
+        } else {
+            self.reset();
+        }
+    }
+
     fn end_drag(&mut self) {
+        if self.clone_pending() {
+            // released before the copies came: nothing to record, the copies get selected later
+            self.drag = None;
+            self.sync_widget();
+            return;
+        }
         if let Some(d) = self.drag.take() {
             // `MarkUndoEnd`: one undo step per drag that changed something
             let changed: Vec<(ItemRef, Transform, Transform)> = d
@@ -2988,6 +3227,7 @@ impl SelectionState {
                 self.undo.push(WorldUndoStep {
                     label,
                     items: changed,
+                    clone: None,
                 });
             }
             for (item, t) in d.last {
@@ -3009,6 +3249,9 @@ impl SelectionState {
 
     fn apply_change(&mut self, ch: WidgetChange) {
         let Some(d) = &self.drag else { return };
+        if d.clone_pending {
+            return;
+        }
         let pivot = d.pivot;
         let starts = d.start.clone();
         let mut lasts = Vec::new();
@@ -3117,6 +3360,24 @@ impl SelectionState {
             }
         }
     }
+}
+
+/// Items the project can copy (`MapSelection.CanCopyPaste`, as far as the world view can move
+/// them through the project).
+pub fn can_clone(r: &ItemRef) -> bool {
+    matches!(
+        r,
+        ItemRef::Entity { interior: None, .. }
+            | ItemRef::MloInstance { .. }
+            | ItemRef::CarGen { .. }
+            | ItemRef::BoxOccluder { .. }
+            | ItemRef::LodLight { .. }
+            | ItemRef::PathNode { .. }
+            | ItemRef::ScenarioPoint { .. }
+            | ItemRef::ScenarioEntityPoint { .. }
+            | ItemRef::ScenarioNode { .. }
+            | ItemRef::Audio { .. }
+    )
 }
 
 /// Keep only the components an item allows to change.
@@ -3296,6 +3557,149 @@ mod tests {
         assert_eq!(c.position, Vec3::ONE);
         assert_eq!(c.rotation, Quat::IDENTITY);
         assert_eq!(c.scale, Vec3::ONE);
+    }
+
+    fn entity_item(index: usize, x: f32) -> SelectedItem {
+        SelectedItem {
+            item: ItemRef::Entity {
+                ymap: 5,
+                index,
+                interior: None,
+            },
+            name: "prop".into(),
+            transform: Transform {
+                position: Vec3::new(x, 0.0, 0.0),
+                ..Transform::IDENTITY
+            },
+            caps: Caps {
+                translate: true,
+                rotate: true,
+                scale: true,
+            },
+            local_box: None,
+            outline: vec![],
+            sphere: (Vec3::new(x, 0.0, 0.0), 1.0),
+            sections: vec![],
+        }
+    }
+
+    #[test]
+    fn shift_drag_clones_then_moves_the_copy() {
+        let mut s = SelectionState::default();
+        s.sel.items = vec![entity_item(0, 1.0)];
+        s.sync_widget();
+        s.widget.mode = WidgetMode::Position;
+        assert!(s.begin_clone());
+        assert!(s.clone_pending());
+        // the project gets the request
+        assert_eq!(
+            s.take_clone_request(),
+            Some(vec![s.sel.items[0].item.clone()])
+        );
+        assert!(s.take_clone_request().is_none());
+        // the widget moves while the copy is not there: nothing changes
+        s.apply_change(WidgetChange::Position {
+            new: Vec3::new(9.0, 0.0, 0.0),
+            old: Vec3::ZERO,
+        });
+        assert_eq!(s.sel.items[0].transform.position.x, 1.0);
+        assert!(s.edited().is_empty());
+        // the structure changed meanwhile: the drag and selection survive
+        s.reset_after_structure_change();
+        assert!(s.clone_pending() && !s.sel.is_empty());
+
+        // the copy exists and is selected: the drag goes on with it
+        let copy = entity_item(1, 1.0);
+        s.clone_created(7, "Clone Entity", vec![copy.item.clone()]);
+        assert_eq!(s.undo_labels(), vec!["Clone Entity".to_string()]);
+        s.sel.items = vec![copy];
+        s.retarget_clone_drag();
+        assert!(!s.clone_pending());
+        s.apply_change(WidgetChange::Position {
+            new: Vec3::new(9.0, 0.0, 0.0),
+            old: Vec3::ZERO,
+        });
+        assert_eq!(s.sel.items[0].transform.position.x, 9.0);
+        s.end_drag();
+        s.take_edits();
+        // the original stays where it was: only the copy has an edit
+        assert_eq!(s.edited().len(), 1);
+        assert_eq!(
+            s.undo_labels(),
+            vec!["prop: Position".to_string(), "Clone Entity".to_string()]
+        );
+
+        // undo: the move first, then the clone (the project removes the copy)
+        assert!(s.undo_redo(false));
+        assert!(s.take_clone_ops().is_empty());
+        assert!(s.undo_redo(false));
+        assert_eq!(s.take_clone_ops(), vec![CloneOp::Undo(7)]);
+        assert!(s.sel.is_empty());
+        // the copy's edit is gone with it
+        assert!(!s.edited().contains_key(&ItemRef::Entity {
+            ymap: 5,
+            index: 1,
+            interior: None
+        }));
+        assert!(s.undo_labels().is_empty());
+        // redo: the clone, then the move
+        assert!(s.undo_redo(true));
+        assert_eq!(s.take_clone_ops(), vec![CloneOp::Redo(7)]);
+        assert!(s.undo_redo(true));
+        assert!(s.take_clone_ops().is_empty());
+    }
+
+    #[test]
+    fn cloning_refuses_several_path_nodes_and_plain_drags_unclonable_items() {
+        let mut s = SelectionState::default();
+        let node = |i: usize| {
+            let mut it = entity_item(0, 0.0);
+            it.item = ItemRef::PathNode { cell: 1, node: i };
+            it
+        };
+        s.sel.items = vec![node(0), node(1)];
+        s.sync_widget();
+        assert!(!s.begin_clone());
+        assert!(!s.clone_pending() && s.drag.is_none());
+        assert_eq!(
+            s.take_clone_message().as_deref(),
+            Some("You cannot clone multiple path nodes at once")
+        );
+        // a collision triangle cannot be copied: a normal drag starts
+        let mut it = entity_item(0, 0.0);
+        it.item = ItemRef::CollisionTri { bounds: 1, tri: 0 };
+        s.sel.items = vec![it];
+        s.sync_widget();
+        assert!(s.begin_clone());
+        assert!(!s.clone_pending() && s.drag.is_some());
+        assert!(s.take_clone_request().is_none());
+        // a single path node can be cloned
+        s.drag = None;
+        s.sel.items = vec![node(3)];
+        assert!(s.begin_clone());
+        assert!(s.clone_pending());
+        assert!(!can_clone(&ItemRef::TrainNode { track: 0, node: 0 }));
+        assert!(can_clone(&ItemRef::ScenarioEntityPoint {
+            region: 1,
+            entity: 0,
+            point: 0
+        }));
+    }
+
+    #[test]
+    fn a_clone_that_never_arrives_is_given_up() {
+        let mut s = SelectionState::default();
+        s.sel.items = vec![entity_item(0, 1.0)];
+        s.sync_widget();
+        assert!(s.begin_clone());
+        s.widget.set_dragging(true);
+        s.clone_failed("Clone: nothing to copy");
+        assert!(!s.clone_pending() && s.drag.is_none());
+        assert!(!s.widget.is_dragging());
+        assert_eq!(
+            s.take_clone_message().as_deref(),
+            Some("Clone: nothing to copy")
+        );
     }
 
     #[test]

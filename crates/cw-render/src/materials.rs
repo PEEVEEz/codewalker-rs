@@ -11,6 +11,8 @@
 //! * specular maps (`SpecSampler` with `specMapIntMask` and `specularIntensityMult`),
 //! * emissive shaders and decals (alpha from vertex colour, depth bias),
 //! * a livery layer over the paint (`vehicle_paint3`, see [`MaterialExt::livery`]),
+//! * a second diffuse layer (`DiffuseSampler2` / `DiffuseExtraSampler`, see
+//!   [`MaterialExt::diffuse2`]),
 //! * `water_*` shaders: the geometry is drawn by the water pass instead (see [`WaterExt`]).
 
 use std::sync::Arc;
@@ -149,6 +151,11 @@ pub struct MaterialExt {
     /// Livery sampler of `vehicle_paint3`: layered over the paint colour (the tint) by its
     /// alpha, like the game; the diffuse texture of the material is not used for it.
     pub livery: Option<TextureInput>,
+    /// `DiffuseSampler2` / `DiffuseExtraSampler` (sRGB): CodeWalker's `BasicPS` puts it over the
+    /// diffuse texture by its alpha (`c = c2.a * c2 + (1 - c2.a) * c`), sampled with the second
+    /// texture coordinates ([`MeshInput::uvs1`](crate::MeshInput::uvs1); a mesh without them uses
+    /// (0.5, 0.5) like CodeWalker's vertex shaders).
+    pub diffuse2: Option<TextureInput>,
     /// `water_*` shaders: drawn by the water shader (`WaterPS`) with these parameters.
     pub water: Option<WaterExt>,
 }
@@ -237,6 +244,7 @@ impl Default for MaterialExt {
             billboard_params: [1.0; 2],
             billboard_up: [0.0, 0.0, 1.0],
             livery: None,
+            diffuse2: None,
             water: None,
         }
     }
@@ -246,6 +254,11 @@ impl MaterialExt {
     /// Terrain material (needs the second vertex colour / texture coordinate set).
     pub fn is_terrain(&self) -> bool {
         self.kind == MaterialKind::Terrain
+    }
+
+    /// Does the material need the second texture coordinates (terrain, second diffuse layer)?
+    pub fn needs_uv1(&self) -> bool {
+        self.is_terrain() || self.diffuse2.is_some()
     }
 
     /// Does this material need the variant pipeline? Plain specular alone does not: the regular
@@ -258,6 +271,7 @@ impl MaterialExt {
             || self.dirt_mask.is_some()
             || self.billboard
             || self.livery.is_some()
+            || self.diffuse2.is_some()
             || self.water.is_some()
     }
 
@@ -298,6 +312,12 @@ impl MaterialExt {
         if have.livery {
             f |= F_LIVERY;
         }
+        if have.diffuse2 {
+            f |= F_DIFFUSE2;
+        }
+        if self.billboard {
+            f |= F_BILLBOARD;
+        }
         f
     }
 }
@@ -314,6 +334,8 @@ const F_EMISSIVE_NIGHT: u32 = 128;
 const F_LAYER0: u32 = 256;
 // F_LAYER1..3 are 512, 1024 and 2048
 const F_LIVERY: u32 = 4096;
+const F_DIFFUSE2: u32 = 16384;
+const F_BILLBOARD: u32 = 32768;
 
 /// Which optional textures were actually resolved.
 #[derive(Clone, Copy, Debug, Default)]
@@ -323,6 +345,7 @@ pub(crate) struct ExtTextures {
     pub lookup: bool,
     pub layers: [bool; 4],
     pub livery: bool,
+    pub diffuse2: bool,
 }
 
 /// GPU copy of [`MaterialExt`] (`Ext` in `materials.wgsl`).
@@ -394,7 +417,8 @@ pub fn set_livery_layer(material: &mut MaterialInput, livery: TextureInput) {
 /// Per-mesh GPU data of a mesh drawn with the material variant pipeline.
 pub struct VariantMesh {
     pub(crate) ext_bg: wgpu::BindGroup,
-    /// Needs the extra vertex stream (colour 1, texture coordinates 1).
+    /// Needs the extra vertex stream (colour 1, texture coordinates 1): terrain meshes and the
+    /// meshes with a second diffuse layer (drawn with the terrain vertex shader).
     pub(crate) terrain: bool,
     pub(crate) decal: bool,
     pub(crate) billboard: bool,
@@ -422,6 +446,9 @@ pub(crate) fn extra_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+/// The last texture binding of the material extension group (bindings 2..= are textures).
+pub(crate) const EXT_LAST_BINDING: u32 = 14;
+
 /// Bind group layout of the material extension (group 2 of `materials.wgsl`).
 pub(crate) fn ext_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let uniform = |binding, vis| wgpu::BindGroupLayoutEntry {
@@ -445,12 +472,12 @@ pub(crate) fn ext_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         count: None,
     };
     // binding 0 is also read by the billboard vertex shader (up axis); 2..=12 are spec, palette,
-    // 4 terrain layers, lookup and 4 layer normals, 13 is the livery
+    // 4 terrain layers, lookup and 4 layer normals, 13 is the livery, 14 the second diffuse
     let mut entries = vec![
         uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
         uniform(1, wgpu::ShaderStages::FRAGMENT),
     ];
-    entries.extend((2..=13).map(tex));
+    entries.extend((2..=EXT_LAST_BINDING).map(tex));
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("cw material ext layout"),
         entries: &entries,
@@ -534,6 +561,26 @@ mod tests {
             ..Default::default()
         };
         assert!(w.needs_variant());
+    }
+
+    #[test]
+    fn diffuse2_and_billboard_bits() {
+        let mut e = MaterialExt::default();
+        assert!(!e.needs_variant() && !e.needs_uv1());
+        e.diffuse2 = Some(TextureInput::rgba8(None, 1, 1, vec![255; 4]));
+        assert!(e.needs_variant() && e.needs_uv1());
+        let have = ExtTextures {
+            diffuse2: true,
+            ..Default::default()
+        };
+        assert!(ExtUniform::new(&e, &have).flags[0] & F_DIFFUSE2 != 0);
+        // the texture failed to resolve: no layer
+        assert!(ExtUniform::new(&e, &ExtTextures::default()).flags[0] & F_DIFFUSE2 == 0);
+        let b = MaterialExt {
+            billboard: true,
+            ..Default::default()
+        };
+        assert!(ExtUniform::new(&b, &ExtTextures::default()).flags[0] & F_BILLBOARD != 0);
     }
 
     #[test]

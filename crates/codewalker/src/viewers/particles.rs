@@ -3,20 +3,28 @@
 //! the particle drawables and the embedded textures. Like CodeWalker's model form for YPT files
 //! it lists the effects and shows the data of the selected item.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cw_core::JenkIndex;
-use cw_render::{Aabb, ModelId, ModelInput, Renderer, Scene, Viewport3d, egui};
+use cw_render::{
+    Aabb, AlphaMode, MaterialInput, MeshInput, ModelId, ModelInput, Renderer, Scene, Shading,
+    Viewport3d, egui,
+};
 use cw_resource::particle::{
     Behaviour, Domain, EffectRule, EmitterRule, EvolutionList, KeyframeProp, ParticleEffectsList,
-    ParticleRule, ParticleSim, ShaderVarValue,
+    ParticleRule, ParticleSim, ShaderVarValue, evolution_names,
 };
-use glam::{Mat4, Vec3};
+use cw_resource::texture::TextureDictionary;
+use glam::{Mat4, Vec2, Vec3};
 
-use crate::convert::{ConvertedDrawable, TextureCtx, TextureSet, convert_drawable};
+use crate::convert::{
+    ConvertedDrawable, TextureCtx, TextureSet, convert_drawable, texture_input, texture_key,
+};
 
+use super::gamedata::entries_named;
 use super::texture::TextureViewer;
-use super::{ViewCtx, Viewer};
+use super::{OpenCtx, ViewCtx, Viewer};
 use crate::filetype::LoadedFile;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +47,43 @@ pub struct ParticlesViewer {
     sel: [usize; 4],
     textures: Option<TextureViewer>,
     preview: Preview3d,
+}
+
+/// Name hash key of the YPT's own texture dictionary in the sprite texture set.
+const OWN_TXD: u32 = 0x7970_7400;
+/// Key of the shared particle texture dictionary (`ptfx.rpf\core.ypt`) in the sprite texture set.
+const CORE_TXD: u32 = 0x636f_7265;
+
+/// The shared particle texture dictionary of the game: `core.ypt` of `ptfx.rpf` (the newest
+/// copy, so an update archive wins). The textures that the particle rules of every other YPT name
+/// (`ptfx_glow`, `ptfx_smoke_wispy_anim`, ...) live there, not in the YPT itself.
+pub fn core_particle_textures(mgr: &cw_rpf::RpfManager) -> Option<Arc<TextureDictionary>> {
+    let all = entries_named(mgr, "core.ypt");
+    let e = all
+        .iter()
+        .rev()
+        .find(|e| {
+            e.path()
+                .to_ascii_lowercase()
+                .ends_with("\\ptfx.rpf\\core.ypt")
+        })
+        .or_else(|| all.last())?;
+    let res = e.extract_resource().ok()?;
+    ParticleEffectsList::from_resource(&res)
+        .ok()?
+        .texture_dictionary
+        .map(Arc::new)
+}
+
+/// The sprite texture a particle rule names: its first texture shader variable with a name
+/// (`diffusetexture`), as `(name hash, name)`.
+pub fn rule_texture(rule: &ParticleRule) -> Option<(u32, String)> {
+    rule.shader_vars.iter().find_map(|v| match &v.value {
+        ShaderVarValue::Texture { hash, name } if !name.is_empty() || *hash != 0 => {
+            Some((*hash, name.clone()))
+        }
+        _ => None,
+    })
 }
 
 /// What the 3D page shows.
@@ -69,6 +114,15 @@ struct Preview3d {
     texture_note: String,
     /// Free and re-upload the models (LOD changed).
     reupload: bool,
+    /// Dictionaries the sprite textures are looked up in (the YPT's own, then `core.ypt`).
+    tex_set: TextureSet,
+    supports_bc: bool,
+    /// Sprite texture of each particle rule.
+    rule_tex: Vec<Option<(u32, String)>>,
+    /// Quad model per sprite texture name hash (`None`: texture not found).
+    sprite_models: HashMap<u32, Option<ModelId>>,
+    /// Mode the viewport shading was last set for.
+    shading_for: Option<PreviewMode>,
 }
 
 fn hash_name(h: u32) -> String {
@@ -130,6 +184,38 @@ fn evolutions_ui(ui: &mut egui::Ui, evo: &Option<EvolutionList>, salt: usize) {
         .show(ui, |ui| {
             for n in &e.evolutions {
                 ui.label(n);
+            }
+            for (pi, p) in e.props.iter().enumerate() {
+                egui::CollapsingHeader::new(format!(
+                    "{} (blend mode {}, {} evolutions)",
+                    p.name(),
+                    p.blend_mode,
+                    p.evolved.len()
+                ))
+                .id_salt(("evo_prop", salt, pi))
+                .show(ui, |ui| {
+                    for (ki, k) in p.evolved.iter().enumerate() {
+                        let name = e
+                            .evolutions
+                            .get(k.evolution_id.max(0) as usize)
+                            .map_or(String::new(), |n| format!(" {n}"));
+                        egui::CollapsingHeader::new(format!(
+                            "Evolution {}{name}{}: {} keyframes",
+                            k.evolution_id,
+                            if k.is_lod_evolution { " (LOD)" } else { "" },
+                            k.keyframes.len()
+                        ))
+                        .id_salt(("evo_key", salt, pi, ki))
+                        .show(ui, |ui| {
+                            for kf in &k.keyframes {
+                                ui.label(format!(
+                                    "t={:.3}: {:.4} {:.4} {:.4} {:.4}",
+                                    kf.time.x, kf.value.x, kf.value.y, kf.value.z, kf.value.w
+                                ));
+                            }
+                        });
+                    }
+                });
             }
         });
     }
@@ -524,7 +610,7 @@ fn emitter_ui(ui: &mut egui::Ui, e: &EmitterRule) {
 
 impl ParticlesViewer {
     /// Parse a YPT file.
-    pub fn new(file: &LoadedFile) -> Result<Self, String> {
+    pub fn new(file: &LoadedFile, ocx: &OpenCtx) -> Result<Self, String> {
         let res = file.resource()?;
         let list =
             ParticleEffectsList::from_resource(res).map_err(|e| format!("{}: {e}", file.name))?;
@@ -532,7 +618,8 @@ impl ParticlesViewer {
             (!d.textures.is_empty())
                 .then(|| TextureViewer::from_textures(file.name.clone(), d.textures.clone()))
         });
-        let preview = Preview3d::build(&list);
+        let core = ocx.manager.as_deref().and_then(core_particle_textures);
+        let preview = Preview3d::build(&list, core, ocx.supports_bc);
         Ok(Self {
             name: file.name.clone(),
             list,
@@ -740,14 +827,26 @@ impl ParticlesViewer {
 
 impl Preview3d {
     /// Convert the drawables of a particle list (blocking; runs on the loading thread).
-    fn build(list: &ParticleEffectsList) -> Self {
+    fn build(
+        list: &ParticleEffectsList,
+        core: Option<Arc<TextureDictionary>>,
+        supports_bc: bool,
+    ) -> Self {
         let mut set = TextureSet::default();
         if let Some(d) = &list.texture_dictionary {
-            set.add(0x7970_7400, Arc::new(d.clone()));
+            set.add(OWN_TXD, Arc::new(d.clone()));
+        }
+        // the drawables use only the embedded textures (CodeWalker: "ypt's apparently only use
+        // embedded textures"); the sprites of the particle rules also find the shared dictionary
+        let mut sprite_set = TextureSet {
+            dicts: set.dicts.clone(),
+        };
+        if let Some(c) = core {
+            sprite_set.add(CORE_TXD, c);
         }
         let mut tex = TextureCtx {
             set: &set,
-            supports_bc: true,
+            supports_bc,
             emitted: Default::default(),
             sources: Default::default(),
             known: None,
@@ -764,8 +863,24 @@ impl Preview3d {
             names.push(name);
         }
         let n = drawables.len();
-        let texture_note = format!("{} embedded textures", set.texture_count());
+        let rule_tex: Vec<Option<(u32, String)>> =
+            list.particle_rules.iter().map(rule_texture).collect();
+        let named = rule_tex.iter().flatten().count();
+        let found = rule_tex
+            .iter()
+            .flatten()
+            .filter(|(h, n)| sprite_set.contains(n, *h))
+            .count();
+        let texture_note = format!(
+            "{} embedded textures; sprite textures found for {found} of {named} particle rules",
+            set.texture_count()
+        );
         Self {
+            tex_set: sprite_set,
+            supports_bc,
+            rule_tex,
+            sprite_models: HashMap::new(),
+            shading_for: None,
             names,
             drawables,
             ids: vec![None; n],
@@ -790,6 +905,63 @@ impl Preview3d {
                 renderer.remove_model(id);
             }
         }
+        for (_, id) in self.sprite_models.drain() {
+            if let Some(id) = id {
+                renderer.remove_model(id);
+            }
+        }
+    }
+
+    /// Quad model of a sprite texture (uploaded on first use). `None` when the texture is in
+    /// none of the dictionaries.
+    fn sprite_model(&mut self, renderer: &mut Renderer, tex: &(u32, String)) -> Option<ModelId> {
+        if let Some(m) = self.sprite_models.get(&tex.0) {
+            return *m;
+        }
+        let model = self.tex_set.find(&tex.1, tex.0).and_then(|(dh, t)| {
+            let th = if t.name_hash != 0 { t.name_hash } else { tex.0 };
+            let diffuse = texture_input(t, Some(texture_key(dh, th)), self.supports_bc).ok()?;
+            let mesh = MeshInput {
+                positions: vec![
+                    Vec3::new(-0.5, 0.0, -0.5),
+                    Vec3::new(0.5, 0.0, -0.5),
+                    Vec3::new(0.5, 0.0, 0.5),
+                    Vec3::new(-0.5, 0.0, 0.5),
+                ],
+                normals: vec![Vec3::NEG_Y; 4],
+                uvs: vec![
+                    Vec2::new(0.0, 1.0),
+                    Vec2::new(1.0, 1.0),
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.0, 0.0),
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: MaterialInput {
+                    diffuse: Some(diffuse),
+                    alpha_mode: AlphaMode::Blend,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            Some(renderer.upload_model(&ModelInput { meshes: vec![mesh] }))
+        });
+        self.sprite_models.insert(tex.0, model);
+        model
+    }
+
+    /// Switch the simulation to another effect: restart it with all evolutions at 0.
+    fn select_effect(&mut self, list: &ParticleEffectsList, effect: usize) {
+        if self.sim_effect == Some(effect) {
+            return;
+        }
+        self.sim.reset();
+        self.sim_effect = Some(effect);
+        let n = list
+            .effect_rules
+            .get(effect)
+            .map_or(0, |e| evolution_names(e).len());
+        self.sim.evolutions = vec![0.0; n];
+        self.sim.lod_evolution = 0.0;
     }
 
     fn ensure_uploaded(&mut self, renderer: &mut Renderer, d: usize) {
@@ -848,13 +1020,30 @@ impl Preview3d {
                 }
             }
         } else if let Some(rule) = list.effect_rules.get(effect) {
-            if self.sim_effect != Some(effect) {
-                self.sim.reset();
-                self.sim_effect = Some(effect);
-            }
-            let cam = &self.viewport.camera;
-            let (right, up) = (cam.right(), cam.up());
-            for s in self.sim.sprites(list) {
+            self.select_effect(list, effect);
+            let (right, up, fwd) = {
+                let cam = &self.viewport.camera;
+                (cam.right(), cam.up(), cam.forward())
+            };
+            for s in self.sim.sprites(list, rule) {
+                let tex = self.rule_tex.get(s.rule).cloned().flatten();
+                let model = tex.and_then(|t| self.sprite_model(renderer, &t));
+                if let Some(id) = model {
+                    // textured billboard facing the camera, tinted by the particle colour
+                    let tr = Mat4::from_cols(
+                        (right * s.size[0]).extend(0.0),
+                        fwd.extend(0.0),
+                        (up * s.size[1]).extend(0.0),
+                        s.pos.extend(1.0),
+                    );
+                    let mut inst = cw_render::Instance::new(id, tr);
+                    inst.tint = [s.colour[0], s.colour[1], s.colour[2], s.colour[3]];
+                    inst.cast_shadow = false;
+                    self.scene.instances.push(inst);
+                    let h = (right * s.size[0] + up * s.size[1]) * 0.5;
+                    bounds = bounds.union(&Aabb::from_points([s.pos - h, s.pos + h]));
+                    continue;
+                }
                 let hw = right * (s.size[0] * 0.5);
                 let hh = up * (s.size[1] * 0.5);
                 let c = [
@@ -883,12 +1072,62 @@ impl Preview3d {
             ] {
                 self.scene.add_line(Vec3::ZERO, axis * 0.5, col);
             }
-            let _ = rule;
+        }
+        if self.shading_for != Some(self.mode) {
+            // sprites carry their own colour: flat shading for them, sun lighting for the models
+            self.shading_for = Some(self.mode);
+            self.viewport.options.shading = if self.mode == PreviewMode::Effect {
+                Shading::Unlit
+            } else {
+                Shading::Lit
+            };
         }
         if !self.framed && bounds.is_valid() {
             self.framed = true;
             self.viewport.camera.frame_aabb(&bounds);
             self.viewport.options.grid_z = bounds.min.z;
+        }
+    }
+
+    /// Sliders for the evolutions of the selected effect: they change the keyframe properties of
+    /// the event emitters' evolved lists live.
+    fn evolutions_panel(&mut self, ui: &mut egui::Ui, list: &ParticleEffectsList, effect: usize) {
+        let Some(rule) = list.effect_rules.get(effect) else {
+            return;
+        };
+        self.select_effect(list, effect);
+        let names = evolution_names(rule);
+        let evolved = rule
+            .event_emitters
+            .iter()
+            .filter_map(|e| e.evolution_list.as_ref())
+            .map(|l| l.props.len())
+            .sum::<usize>();
+        let has_lod = rule
+            .event_emitters
+            .iter()
+            .filter_map(|e| e.evolution_list.as_ref())
+            .flat_map(|l| l.props.iter())
+            .flat_map(|p| p.evolved.iter())
+            .any(|k| k.is_lod_evolution);
+        if names.is_empty() && !has_lod {
+            ui.label("No evolutions");
+            return;
+        }
+        ui.separator();
+        ui.strong(format!("Evolutions ({evolved} evolved properties)"));
+        self.sim.evolutions.resize(names.len(), 0.0);
+        for (i, n) in names.iter().enumerate() {
+            ui.add(egui::Slider::new(&mut self.sim.evolutions[i], 0.0..=1.0).text(n));
+        }
+        if has_lod {
+            ui.add(
+                egui::Slider::new(&mut self.sim.lod_evolution, 0.0..=1.0).text("LOD (distance)"),
+            );
+        }
+        if ui.button("Reset evolutions").clicked() {
+            self.sim.evolutions.iter_mut().for_each(|v| *v = 0.0);
+            self.sim.lod_evolution = 0.0;
         }
     }
 
@@ -966,9 +1205,12 @@ impl Preview3d {
                                 }
                             });
                             ui.label(format!("{} particles", self.sim.len()));
+                            self.evolutions_panel(ui, list, effect);
                             ui.small(
-                                "Approximate preview: coloured quads from the emitter and particle \
-                             rules (spawn rate, domains, speed, acceleration, size, colour).",
+                                "Approximate preview: sprites from the emitter and particle rules \
+                             (spawn rate, domains, speed, acceleration, size, colour) with the \
+                             rule's texture. CodeWalker has no particle preview; it shows only the \
+                             drawables and the data.",
                             );
                         }
                     }
@@ -1151,6 +1393,9 @@ mod tests {
         let mut sprites_shown = 0;
         let mut total = 0;
         let want = ["core", "veh_", "weap", "scr_"];
+        let core = core_particle_textures(&mgr);
+        assert!(core.is_some(), "ptfx.rpf core.ypt textures");
+        let mut textured_sprites = 0;
         for e in mgr.iter_entries() {
             if !e.name().to_ascii_lowercase().ends_with(".ypt") {
                 continue;
@@ -1172,7 +1417,7 @@ mod tests {
             if n_draw > 0 {
                 with_drawables += 1;
             }
-            let mut p = Preview3d::build(&list);
+            let mut p = Preview3d::build(&list, core.clone(), r.supports_bc());
             // pick the effect with the most event emitters for the sprite test
             let eff = list
                 .effect_rules
@@ -1215,6 +1460,7 @@ mod tests {
                 p.sim_effect = Some(eff);
                 if !p.sim.is_empty() {
                     p.build_scene(&mut r, &list, eff);
+                    textured_sprites += p.scene.instances.len();
                     r.render(&target, &p.viewport.camera, &p.scene, &p.viewport.options);
                     let img = r.read_pixels(&target);
                     println!(
@@ -1235,5 +1481,161 @@ mod tests {
         }
         println!("{total} ypt files, {with_drawables} with drawables checked");
         assert!(shown > 0, "at least one YPT with drawables rendered");
+        assert!(
+            textured_sprites > 0,
+            "sprites are drawn with their textures"
+        );
+    }
+
+    /// Real effects: the textured billboards of the sprite preview change the picture (the same
+    /// scene without the sprite instances renders differently). PNGs go to `$YPT_PNG_DIR`.
+    #[test]
+    #[ignore = "needs the game and a GPU"]
+    fn real_ypt_textured_sprites_render() {
+        let (Some(mgr), Some(mut r)) = (manager(), headless()) else {
+            eprintln!("no game or no GPU; skipping");
+            return;
+        };
+        let (w, h) = (480u32, 360u32);
+        let target = r.create_target(w, h);
+        let core = core_particle_textures(&mgr);
+        let mut shown = 0;
+        'files: for e in mgr.iter_entries() {
+            let n = e.name().to_ascii_lowercase();
+            if !n.ends_with(".ypt") || !(n.starts_with("scr_") || n.starts_with("core")) {
+                continue;
+            }
+            let Ok(res) = e.extract_resource() else {
+                continue;
+            };
+            let Ok(list) = ParticleEffectsList::from_resource(&res) else {
+                continue;
+            };
+            let mut p = Preview3d::build(&list, core.clone(), r.supports_bc());
+            p.mode = PreviewMode::Effect;
+            for (ei, rule) in list.effect_rules.iter().enumerate().take(25) {
+                p.sim_effect = None;
+                p.select_effect(&list, ei);
+                for _ in 0..45 {
+                    p.sim.step(&list, rule, 1.0 / 30.0);
+                }
+                let sprites = p.sim.sprites(&list, rule);
+                let big = sprites
+                    .iter()
+                    .filter(|s| s.colour[3] > 0.4 && s.size[0] > 0.2)
+                    .count();
+                if big < 5 {
+                    continue;
+                }
+                p.framed = false;
+                p.build_scene(&mut r, &list, ei);
+                if p.scene.instances.len() < 5 {
+                    continue;
+                }
+                r.render(&target, &p.viewport.camera, &p.scene, &p.viewport.options);
+                let with = r.read_pixels(&target);
+                p.scene.instances.clear();
+                r.render(&target, &p.viewport.camera, &p.scene, &p.viewport.options);
+                let without = r.read_pixels(&target);
+                let diff = with
+                    .chunks(4)
+                    .zip(without.chunks(4))
+                    .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 12))
+                    .count();
+                println!(
+                    "{} / {}: {} sprites, {diff} px differ",
+                    e.name(),
+                    rule.name,
+                    sprites.len()
+                );
+                if let Ok(dir) = std::env::var("YPT_PNG_DIR") {
+                    let im = image::RgbaImage::from_raw(w, h, with).unwrap();
+                    let _ = im.save(std::path::Path::new(&dir).join(format!(
+                        "sprites_{}_{}.png",
+                        e.name(),
+                        rule.name
+                    )));
+                }
+                if diff > 300 {
+                    shown += 1;
+                    if shown >= 2 {
+                        break 'files;
+                    }
+                }
+            }
+            p.free_gpu(&mut r);
+        }
+        assert!(shown > 0, "textured sprites are visible");
+    }
+
+    /// Real YPT files: moving an evolution slider changes the particles of effects that have
+    /// evolved keyframe properties (size, colour, spawn rate, ...).
+    #[test]
+    #[ignore = "needs the game"]
+    fn real_ypt_evolutions_change_particles() {
+        let Some(mgr) = manager() else {
+            eprintln!("no game; skipping");
+            return;
+        };
+        let (mut effects, mut with_evo, mut changed) = (0, 0, 0);
+        let mut example = String::new();
+        for e in mgr.iter_entries() {
+            if !e.name().to_ascii_lowercase().ends_with(".ypt") {
+                continue;
+            }
+            let Ok(res) = e.extract_resource() else {
+                continue;
+            };
+            let Ok(list) = ParticleEffectsList::from_resource(&res) else {
+                continue;
+            };
+            for rule in list.effect_rules.iter().take(40) {
+                effects += 1;
+                let names = evolution_names(rule);
+                let evolved = rule
+                    .event_emitters
+                    .iter()
+                    .filter_map(|e| e.evolution_list.as_ref())
+                    .any(|l| !l.props.is_empty());
+                if names.is_empty() || !evolved {
+                    continue;
+                }
+                with_evo += 1;
+                let run = |v: f32| {
+                    let mut sim = ParticleSim::new();
+                    sim.evolutions = vec![v; names.len()];
+                    sim.lod_evolution = v;
+                    for _ in 0..60 {
+                        sim.step(&list, rule, 1.0 / 30.0);
+                    }
+                    sim.sprites(&list, rule)
+                };
+                let (a, b) = (run(0.0), run(1.0));
+                let differs = a.len() != b.len()
+                    || a.iter()
+                        .zip(&b)
+                        .any(|(x, y)| x.size != y.size || x.colour != y.colour || x.pos != y.pos);
+                if differs {
+                    changed += 1;
+                    if example.is_empty() {
+                        example = format!(
+                            "{} / {} ({} -> {} particles)",
+                            e.name(),
+                            rule.name,
+                            a.len(),
+                            b.len()
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{effects} effects, {with_evo} with evolved properties, {changed} change with the evolutions; e.g. {example}"
+        );
+        assert!(with_evo > 100, "effects with evolutions");
+        assert!(
+            changed * 2 > with_evo,
+            "most evolved effects react to their evolutions"
+        );
     }
 }

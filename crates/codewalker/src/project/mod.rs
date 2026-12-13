@@ -3,6 +3,7 @@
 //! panels, undo / redo, copy / paste and saving. Project items are drawn in the World view
 //! through [`overlay`] and edited ymaps replace the game's ymaps of the same name.
 
+pub mod cloning;
 pub mod cwproj;
 pub mod editing;
 pub mod items;
@@ -129,6 +130,9 @@ pub struct ProjectWindow {
     /// Project selection last sent to the world view (project -> world link).
     last_proj_sel: Sel,
     structure_changed: bool,
+    /// Clones made from the world view, for their undo / redo.
+    clones: HashMap<u64, cloning::CloneRecord>,
+    next_clone: u64,
 }
 
 impl Default for ProjectWindow {
@@ -151,6 +155,8 @@ impl Default for ProjectWindow {
             last_world_sel: None,
             last_proj_sel: Sel::None,
             structure_changed: false,
+            clones: HashMap::new(),
+            next_clone: 1,
         }
     }
 }
@@ -967,6 +973,8 @@ impl ProjectWindow {
             self.last_world_sel = primary;
             return;
         }
+        // Shift + drag clones, and the undo / redo of those clones, come first
+        let cloned = self.handle_world_clones(st);
         for ed in edits {
             if !ed.finished {
                 continue;
@@ -1002,7 +1010,8 @@ impl ProjectWindow {
                 self.select(Sel::Item(r));
             }
         }
-        if primary != self.last_world_sel {
+        // after a clone the original is still the world's selection for a frame or two
+        if primary != self.last_world_sel && !cloned {
             if let Some(w) = &primary
                 && let Some(p) = &self.project
                 && let Some(r) = world_to_project(p, w)
@@ -1026,8 +1035,10 @@ impl ProjectWindow {
         }
         if self.structure_changed {
             // indices of project items moved: drop the view's stale per-item transforms
-            st.reset();
-            self.last_world_sel = None;
+            st.reset_after_structure_change();
+            if !st.clone_pending() {
+                self.last_world_sel = None;
+            }
             self.structure_changed = false;
         }
     }

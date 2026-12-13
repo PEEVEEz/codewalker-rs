@@ -27,11 +27,20 @@ pub(super) enum FxPhase {
     /// Forward shading: everything, in one go (opaque variants, grass, blended variants, water,
     /// LOD / distant lights).
     All,
-    /// Deferred shading, after the light passes and before the blended meshes: the drawable
-    /// water meshes (the other opaque variants are in the G-buffer), grass and the water.
-    DeferredOpaque,
-    /// Deferred shading, after the blended meshes: blended variants and the LOD / distant lights.
-    DeferredBlend,
+    /// Deferred shading, after the light passes: the LOD / distant light sprites (everything
+    /// else is in the G-buffer, see [`Renderer::fx_draw_gbuffer_blended`]).
+    DeferredLights,
+}
+
+/// The second texture coordinates of vertex `i` for the extra vertex stream: the mesh's own;
+/// without them terrain uses the first set and the other shaders (0.5, 0.5), like CodeWalker's
+/// vertex shaders (`Texcoord1 = 0.5` for the vertex types without a second set).
+fn extra_uv1(m: &MeshInput, i: usize, terrain: bool) -> [f32; 2] {
+    match m.uvs1.get(i) {
+        Some(u) => u.to_array(),
+        None if terrain => m.uvs.get(i).map_or([0.0; 2], |u| u.to_array()),
+        None => [0.5; 2],
+    }
 }
 
 impl Renderer {
@@ -82,6 +91,7 @@ impl Renderer {
             .collect();
         let lookup = self.ext_texture(&ext.lookup, false, "terrain lookup");
         let livery = self.ext_texture(&ext.livery, true, "livery");
+        let diffuse2 = self.ext_texture(&ext.diffuse2, true, "diffuse 2");
         let water_mesh = ext.water.as_ref().map(|w| {
             let foam = self.ext_texture(&w.foam, true, "water foam");
             let flow = self.ext_texture(&w.flow, false, "water flow");
@@ -102,6 +112,7 @@ impl Renderer {
                 layers[3].is_some(),
             ],
             livery: livery.is_some(),
+            diffuse2: diffuse2.is_some(),
         };
         let uniform = ExtUniform::new(ext, &have);
         let ubuf = self
@@ -129,6 +140,8 @@ impl Renderer {
             pick(&lnorm[2], &flat),
             pick(&lnorm[3], &flat),
             pick(&livery, &white),
+            // (unused without the layer: F_DIFFUSE2 off)
+            pick(&diffuse2, &white),
         ];
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -151,17 +164,15 @@ impl Renderer {
             layout: &self.fx.ext_layout,
             entries: &entries,
         });
-        let terrain = ext.is_terrain();
+        // the extra vertex stream (terrain vertex path): terrain blends, second diffuse layer
+        let is_terrain = ext.is_terrain();
+        let terrain = is_terrain || diffuse2.is_some();
         let extra_vb = terrain.then(|| {
             let n = m.positions.len();
             let v: Vec<ExtraVertex> = (0..n)
                 .map(|i| ExtraVertex {
                     colour1: m.colours1.get(i).copied().unwrap_or([0, 0, 0, 255]),
-                    uv1: m
-                        .uvs1
-                        .get(i)
-                        .or_else(|| m.uvs.get(i))
-                        .map_or([0.0; 2], |u| u.to_array()),
+                    uv1: extra_uv1(m, i, is_terrain),
                 })
                 .collect();
             self.device
@@ -178,6 +189,7 @@ impl Renderer {
         keep.extend(lnorm.into_iter().flatten());
         keep.extend(lookup);
         keep.extend(livery);
+        keep.extend(diffuse2);
         self.fx.has_variants = true;
         self.fx.has_water_meshes |= water_mesh.is_some();
         Some(VariantMesh {
@@ -215,7 +227,7 @@ impl Renderer {
             blend: if key.blend { Some(ALPHA_BLEND) } else { None },
             write_mask: wgpu::ColorWrites::COLOR,
         })];
-        let gbuffer = deferred::gbuffer_targets();
+        let gbuffer = deferred::gbuffer_targets_for(key.blend);
         let p = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -252,7 +264,11 @@ impl Renderer {
                 multisample: multisample(),
                 fragment: Some(wgpu::FragmentState {
                     module: &self.fx.variant_shader,
-                    entry_point: Some(if key.gbuffer { "fs_gbuffer" } else { "fs_main" }),
+                    entry_point: Some(match (key.gbuffer, key.blend) {
+                        (false, _) => "fs_main",
+                        (true, false) => "fs_gbuffer",
+                        (true, true) => "fs_gbuffer_blend",
+                    }),
                     compilation_options: Default::default(),
                     targets: if key.gbuffer { &gbuffer } else { &colour },
                 }),
@@ -262,13 +278,20 @@ impl Renderer {
         self.fx.variants.insert(key, p);
     }
 
-    /// The pipeline of the drawable `water_*` meshes (`water_geom.wgsl`): alpha blended, no depth
-    /// writes, foam / decal shaders with a depth bias over the surface.
-    fn fx_water_pipeline(&mut self, overlay: bool, polygon_line: bool) {
-        if self.fx.water.has_geom_pipeline(overlay, polygon_line) {
+    /// The pipeline of the drawable `water_*` meshes (`water_geom.wgsl`): alpha blended, foam /
+    /// decal shaders with a depth bias over the surface. Forward: no depth writes. G-buffer
+    /// (`gbuffer`, CodeWalker's deferred `WaterPS_Deferred`): blended into the G-buffer, the
+    /// water surfaces write depth (CodeWalker's water batches), the overlays do not (its second
+    /// water pass).
+    fn fx_water_pipeline(&mut self, overlay: bool, polygon_line: bool, gbuffer: bool) {
+        if self
+            .fx
+            .water
+            .has_geom_pipeline(overlay, polygon_line, gbuffer)
+        {
             return;
         }
-        let mut depth = depth_state(false, wgpu::CompareFunction::Greater);
+        let mut depth = depth_state(gbuffer && !overlay, wgpu::CompareFunction::Greater);
         if overlay {
             depth.bias = wgpu::DepthBiasState {
                 constant: 8,
@@ -276,6 +299,12 @@ impl Renderer {
                 clamp: 0.0,
             };
         }
+        let colour = [Some(wgpu::ColorTargetState {
+            format: COLOR_FORMAT,
+            blend: Some(ALPHA_BLEND),
+            write_mask: wgpu::ColorWrites::COLOR,
+        })];
+        let gb = deferred::gbuffer_blend_targets();
         let module = &self.fx.water.module;
         let p = self
             .device
@@ -303,13 +332,13 @@ impl Renderer {
                 multisample: multisample(),
                 fragment: Some(wgpu::FragmentState {
                     module,
-                    entry_point: Some("fs_geom"),
+                    entry_point: Some(if gbuffer {
+                        "fs_geom_gbuffer"
+                    } else {
+                        "fs_geom"
+                    }),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR_FORMAT,
-                        blend: Some(ALPHA_BLEND),
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
+                    targets: if gbuffer { &gb } else { &colour },
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -317,7 +346,7 @@ impl Renderer {
         self.fx
             .water
             .geom_pipelines
-            .insert((overlay, polygon_line), p);
+            .insert((overlay, polygon_line, gbuffer), p);
     }
 
     /// Per frame work before the pass is recorded: fx uniforms, variant pipelines.
@@ -335,7 +364,7 @@ impl Renderer {
         self.fx.write_globals();
         if self.fx.has_water_meshes && self.fx.has_variants && self.fx.options.material_variants {
             for overlay in [false, true] {
-                self.fx_water_pipeline(overlay, polygon_line);
+                self.fx_water_pipeline(overlay, polygon_line, gbuffer);
             }
         }
         if self.fx.has_variants && self.fx.options.material_variants {
@@ -352,8 +381,12 @@ impl Renderer {
             for (terrain, billboard) in [(false, false), (true, false), (false, true)] {
                 self.fx_variant_pipeline(key(terrain, billboard, false, false, gbuffer));
             }
-            for decal in [false, true] {
-                self.fx_variant_pipeline(key(false, false, true, decal, false));
+            // blended: forward, or blended into the G-buffer when deferred (the terrain vertex
+            // path also carries the second diffuse layer's texture coordinates)
+            for terrain in [false, true] {
+                for decal in [false, true] {
+                    self.fx_variant_pipeline(key(terrain, false, true, decal, gbuffer));
+                }
             }
         }
     }
@@ -379,11 +412,17 @@ impl Renderer {
             key(false, false, false, false, true),
             key(true, false, false, false, true),
             key(false, true, false, false, true),
+            key(false, false, true, false, true),
+            key(false, false, true, true, true),
+            key(true, false, true, true, false),
+            key(true, false, true, true, true),
         ] {
             self.fx_variant_pipeline(k);
         }
         for overlay in [false, true] {
-            self.fx_water_pipeline(overlay, false);
+            for gbuffer in [false, true] {
+                self.fx_water_pipeline(overlay, false, gbuffer);
+            }
         }
     }
 
@@ -458,6 +497,198 @@ impl Renderer {
         drawn
     }
 
+    /// The blended part of the G-buffer pass (deferred shading; group 0 is bound), in
+    /// CodeWalker's order: the decal variants (its decal batches follow the opaque ones), grass
+    /// (alpha to coverage), the water quads, then the alpha blended meshes of `blended` back to
+    /// front: plain meshes, blended variants (glass, emissive alpha ...) and drawable water
+    /// (CodeWalker's water, alpha and glass batches). With a render mode (`rm_on`) the blended
+    /// meshes are drawn by the render mode pipelines. Returns the statistics (not yet counted in
+    /// `stats`, except triangles).
+    pub(super) fn fx_draw_gbuffer_blended(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        blended: &[(f32, ModelId, InstanceRaw)],
+        blend_start: u32,
+        opts: &ViewOptions,
+        rm_on: bool,
+        stats: &mut FrameStats,
+    ) -> crate::fx::FxStats {
+        let fx = &self.fx;
+        let cull = opts.backface_cull;
+        let mut out = crate::fx::FxStats::default();
+        let ibuf = self.instance_buf.get();
+        let variants_on = fx.has_variants && fx.options.material_variants && !rm_on;
+        let variant_key = |v: &crate::materials::VariantMesh| VariantKey {
+            terrain: v.terrain,
+            billboard: v.billboard,
+            blend: true,
+            decal: v.decal,
+            cull,
+            polygon_line: false,
+            gbuffer: true,
+        };
+        // the pipeline set last (skips redundant switches)
+        let last: std::cell::Cell<Option<*const wgpu::RenderPipeline>> = std::cell::Cell::new(None);
+        let set_pipeline = |pass: &mut wgpu::RenderPass<'_>,
+                            p: &wgpu::RenderPipeline,
+                            out: &mut crate::fx::FxStats| {
+            if last.get() != Some(p as *const _) {
+                pass.set_pipeline(p);
+                last.set(Some(p as *const _));
+                out.pipeline_sets += 1;
+            }
+        };
+        let mut triangles = 0u64;
+        // one blended mesh of instance `i` (variants and plain meshes)
+        let mut draw = |pass: &mut wgpu::RenderPass<'_>,
+                        mesh: &GpuMesh,
+                        ibuf: &wgpu::Buffer,
+                        i: u32,
+                        out: &mut crate::fx::FxStats|
+         -> bool {
+            match &mesh.variant {
+                Some(v) if variants_on => {
+                    if let Some(w) = &v.water {
+                        let Some(p) = fx.water.geom_pipelines.get(&(w.overlay, false, true)) else {
+                            return false;
+                        };
+                        set_pipeline(pass, p, out);
+                        pass.set_bind_group(1, fx.water.globals_bind_group(), &[]);
+                        pass.set_bind_group(2, &mesh.material_bg, &[]);
+                        pass.set_bind_group(3, &w.bg, &[]);
+                        out.bind_group_sets += 3;
+                    } else {
+                        let Some(p) = fx.variants.get(&variant_key(v)) else {
+                            return false;
+                        };
+                        set_pipeline(pass, p, out);
+                        pass.set_bind_group(1, &mesh.material_bg, &[]);
+                        pass.set_bind_group(2, &v.ext_bg, &[]);
+                        out.bind_group_sets += 2;
+                        if let Some(e) = &v.extra_vb {
+                            pass.set_vertex_buffer(2, e.slice(..));
+                            out.buffer_sets += 1;
+                        }
+                    }
+                    out.variant_meshes += 1;
+                }
+                _ => {
+                    let Some(p) = self.mesh_pipelines.get(&MeshKey {
+                        blend: true,
+                        cull,
+                        polygon_line: false,
+                        line_list: false,
+                        gbuffer: true,
+                    }) else {
+                        return false;
+                    };
+                    set_pipeline(pass, p, out);
+                    pass.set_bind_group(1, &mesh.material_bg, &[]);
+                    out.bind_group_sets += 1;
+                }
+            }
+            pass.set_vertex_buffer(0, mesh.vb());
+            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.set_index_buffer(mesh.ib(), mesh.index_format);
+            pass.draw_indexed(0..mesh.index_count, 0, i..i + 1);
+            out.buffer_sets += 3;
+            out.draw_calls += 1;
+            triangles += (mesh.index_count / 3) as u64;
+            true
+        };
+        let is_decal = |m: &GpuMesh| {
+            m.variant
+                .as_ref()
+                .is_some_and(|v| v.decal && v.water.is_none())
+        };
+
+        // decals
+        if let (true, Some(ibuf)) = (variants_on, ibuf) {
+            for (n, (_, mid, _)) in blended.iter().enumerate() {
+                let Some(model) = self.models.get(mid) else {
+                    continue;
+                };
+                for mesh in model
+                    .meshes
+                    .iter()
+                    .filter(|m| m.alpha_mode == AlphaMode::Blend && is_decal(m))
+                {
+                    draw(pass, mesh, ibuf, blend_start + n as u32, &mut out);
+                }
+            }
+        }
+
+        // grass (alpha to coverage, depth written)
+        if fx.options.grass {
+            let mut any = false;
+            for (buf, count, model) in fx.grass.visible_batches() {
+                let Some(model) = self.models.get(&model) else {
+                    continue;
+                };
+                if !any {
+                    pass.set_pipeline(fx.grass.pipeline_gbuffer());
+                    last.set(None);
+                    pass.set_bind_group(2, &fx.fxg_bg, &[]);
+                    out.pipeline_sets += 1;
+                    out.bind_group_sets += 1;
+                    any = true;
+                }
+                pass.set_vertex_buffer(1, buf.slice(..));
+                for mesh in &model.meshes {
+                    pass.set_bind_group(1, &mesh.material_bg, &[]);
+                    pass.set_vertex_buffer(0, mesh.vb());
+                    pass.set_index_buffer(mesh.ib(), mesh.index_format);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..count);
+                    out.draw_calls += 1;
+                    out.bind_group_sets += 1;
+                    out.buffer_sets += 3;
+                    out.grass_instances += count as u64;
+                }
+            }
+        }
+
+        // the water quads (depth written)
+        if fx.options.water {
+            let n = fx.water.draw_gbuffer(pass);
+            if n > 0 {
+                last.set(None);
+                out.draw_calls += n;
+                out.pipeline_sets += 1;
+            }
+        }
+
+        // alpha blended, glass and drawable water meshes, back to front
+        if rm_on {
+            // (counts its draw calls and triangles in `stats` itself)
+            self.rm_draw(
+                pass,
+                &[],
+                blended,
+                blend_start,
+                opts,
+                false,
+                true,
+                true,
+                stats,
+            );
+        } else if let Some(ibuf) = ibuf {
+            for (n, (_, mid, _)) in blended.iter().enumerate() {
+                let Some(model) = self.models.get(mid) else {
+                    continue;
+                };
+                for mesh in model
+                    .meshes
+                    .iter()
+                    .filter(|m| m.alpha_mode == AlphaMode::Blend && !(variants_on && is_decal(m)))
+                {
+                    draw(pass, mesh, ibuf, blend_start + n as u32, &mut out);
+                }
+            }
+        }
+        stats.triangles += triangles;
+        out
+    }
+
     /// Draw the effects inside the scene pass (group 0 is bound). `phase` picks what (see
     /// [`FxPhase`]).
     #[allow(clippy::too_many_arguments)]
@@ -472,11 +703,10 @@ impl Renderer {
         line_list: bool,
         phase: FxPhase,
     ) -> crate::fx::FxStats {
-        // (opaque variants, only their drawable water, grass, blended variants, water, lights)
-        let (do_opaque, water_only, do_grass, do_blend, do_water, do_lights) = match phase {
-            FxPhase::All => (true, false, true, true, true, true),
-            FxPhase::DeferredOpaque => (true, true, true, false, true, false),
-            FxPhase::DeferredBlend => (false, false, false, true, false, true),
+        // (opaque variants, grass, blended variants, water, lights)
+        let (do_opaque, do_grass, do_blend, do_water, do_lights) = match phase {
+            FxPhase::All => (true, true, true, true, true),
+            FxPhase::DeferredLights => (false, false, false, false, true),
         };
         let fx = &self.fx;
         let mut calls = 0u32;
@@ -501,7 +731,11 @@ impl Renderer {
             let Some(v) = &mesh.variant else { return false };
             if let Some(w) = &v.water {
                 // drawable water: the water shader, group 1 is the water globals
-                let Some(p) = fx.water.geom_pipelines.get(&(w.overlay, polygon_line)) else {
+                let Some(p) = fx
+                    .water
+                    .geom_pipelines
+                    .get(&(w.overlay, polygon_line, false))
+                else {
                     return false;
                 };
                 pass.set_pipeline(p);
@@ -558,9 +792,6 @@ impl Renderer {
                     .meshes
                     .iter()
                     .filter(|m| m.alpha_mode != AlphaMode::Blend)
-                    .filter(|m| {
-                        !water_only || m.variant.as_ref().is_some_and(|v| v.water.is_some())
-                    })
                 {
                     if draw_variant(pass, mesh, ibuf, first..first + count, false, &mut last) {
                         calls += 1;

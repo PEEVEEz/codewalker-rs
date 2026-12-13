@@ -187,6 +187,8 @@ struct RmKey {
     blend: bool,
     cull: bool,
     polygon_line: bool,
+    /// Deferred shading: into the G-buffer (`fs_gbuffer` / `fs_gbuffer_blend`).
+    gbuffer: bool,
 }
 
 #[repr(C)]
@@ -286,7 +288,7 @@ impl RmState {
                 resource: fx_globals.as_entire_binding(),
             },
         ];
-        for b in 2..=13 {
+        for b in 2..=crate::materials::EXT_LAST_BINDING {
             entries.push(wgpu::BindGroupEntry {
                 binding: b,
                 resource: wgpu::BindingResource::TextureView(&grey.view),
@@ -386,8 +388,10 @@ impl Renderer {
     }
 
     /// Per frame work before recording: decide whether the render mode pipelines draw, prepare
-    /// their resources and temporarily adjust the other passes (no material variants, no
-    /// deferred lights while a debug mode is shown; HD lights added otherwise).
+    /// their resources and temporarily adjust the other passes (no material variants while a
+    /// debug mode is shown; HD lights added to the deferred lights). `gbuffer`: the frame is
+    /// drawn deferred (the render modes go into the G-buffer and are lit there, like
+    /// CodeWalker's `BasicPS_Deferred`).
     pub(super) fn rm_begin(
         &mut self,
         opts: &ViewOptions,
@@ -395,6 +399,7 @@ impl Renderer {
         blended: &[(f32, ModelId, InstanceRaw)],
         line_list: bool,
         polygon_line: bool,
+        gbuffer: bool,
     ) -> RmFrame {
         let on = opts.render_mode != RenderMode::Default && !line_list;
         let mut frame = RmFrame {
@@ -402,23 +407,18 @@ impl Renderer {
             saved_variants: self.fx.options.material_variants,
             base_lights: None,
         };
-        if !on {
-            if !self.rm.hd_lights.is_empty() {
-                let base = self.deferred_lights().to_vec();
-                let mut all = base.clone();
-                all.extend_from_slice(&self.rm.hd_lights);
-                self.set_deferred_lights(all);
-                frame.base_lights = Some(base);
-            }
-            return frame;
-        }
-        // the debug views replace every material, deferred lights would light the regular albedo
-        self.fx.options.material_variants = false;
-        let base = self.deferred_lights().to_vec();
-        if !base.is_empty() {
-            self.set_deferred_lights(Vec::new());
+        if !self.rm.hd_lights.is_empty() {
+            let base = self.deferred_lights().to_vec();
+            let mut all = base.clone();
+            all.extend_from_slice(&self.rm.hd_lights);
+            self.set_deferred_lights(all);
             frame.base_lights = Some(base);
         }
+        if !on {
+            return frame;
+        }
+        // the debug views replace every material
+        self.fx.options.material_variants = false;
         let (kind, index) = opts.render_mode.shader_params();
         let raw = ModeRaw {
             v: [
@@ -449,11 +449,13 @@ impl Renderer {
             self.rm.zero_verts = need.next_power_of_two();
             self.rm.zero_buf = zero_buffer(&self.device, self.rm.zero_verts);
         }
+        let polygon_line = polygon_line && !gbuffer;
         if !batches.is_empty() {
             self.rm_pipeline(RmKey {
                 blend: false,
                 cull: opts.backface_cull,
                 polygon_line,
+                gbuffer,
             });
         }
         if !blended.is_empty() {
@@ -461,6 +463,7 @@ impl Renderer {
                 blend: true,
                 cull: opts.backface_cull,
                 polygon_line,
+                gbuffer,
             });
         }
         frame
@@ -474,10 +477,31 @@ impl Renderer {
         }
     }
 
+    /// Build the render mode pipelines now (forward and G-buffer, opaque and blended; "Reload
+    /// shaders" calls this inside its error scope).
+    pub(super) fn rm_validate_pipelines(&mut self) {
+        for blend in [false, true] {
+            for gbuffer in [false, true] {
+                self.rm_pipeline(RmKey {
+                    blend,
+                    cull: false,
+                    polygon_line: false,
+                    gbuffer,
+                });
+            }
+        }
+    }
+
     fn rm_pipeline(&mut self, key: RmKey) {
         if self.rm.pipelines.contains_key(&key) {
             return;
         }
+        let colour = [Some(wgpu::ColorTargetState {
+            format: COLOR_FORMAT,
+            blend: if key.blend { Some(ALPHA_BLEND) } else { None },
+            write_mask: wgpu::ColorWrites::COLOR,
+        })];
+        let gbuffer = super::deferred::gbuffer_targets_for(key.blend);
         let p = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -512,13 +536,13 @@ impl Renderer {
                 multisample: multisample(),
                 fragment: Some(wgpu::FragmentState {
                     module: &self.rm.shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(match (key.gbuffer, key.blend) {
+                        (false, _) => "fs_main",
+                        (true, false) => "fs_gbuffer",
+                        (true, true) => "fs_gbuffer_blend",
+                    }),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR_FORMAT,
-                        blend: if key.blend { Some(ALPHA_BLEND) } else { None },
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
+                    targets: if key.gbuffer { &gbuffer } else { &colour },
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -528,7 +552,8 @@ impl Renderer {
 
     /// Draw the opaque / cutout meshes (`blend_pass` false, `batches`) or the blended meshes
     /// (`blend_pass` true, `blended` starting at instance `blend_start`) with the render mode
-    /// pipelines. Returns the draw calls.
+    /// pipelines, into the colour target or (`gbuffer`) the deferred G-buffer. Returns the draw
+    /// calls (also counted in `stats`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rm_draw(
         &self,
@@ -539,6 +564,7 @@ impl Renderer {
         opts: &ViewOptions,
         polygon_line: bool,
         blend_pass: bool,
+        gbuffer: bool,
         stats: &mut FrameStats,
     ) -> u32 {
         let Some(ibuf) = self.instance_buf.get() else {
@@ -547,7 +573,8 @@ impl Renderer {
         let key = RmKey {
             blend: blend_pass,
             cull: opts.backface_cull,
-            polygon_line,
+            polygon_line: polygon_line && !gbuffer,
+            gbuffer,
         };
         let Some(pipeline) = self.rm.pipelines.get(&key) else {
             return 0;

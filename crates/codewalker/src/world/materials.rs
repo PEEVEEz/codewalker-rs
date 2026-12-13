@@ -128,8 +128,10 @@ fn ref_name(t: &TextureRef) -> String {
 }
 
 /// Texture params used by [`apply`] beyond diffuse / normal.
-const EXTRA_SAMPLERS: [&str; 15] = [
+const EXTRA_SAMPLERS: [&str; 17] = [
     "SpecSampler",
+    "DiffuseSampler2",
+    "DiffuseExtraSampler",
     "TintPaletteSampler",
     "TextureSamplerDiffPal",
     "lookupSampler",
@@ -194,6 +196,11 @@ fn tex_input(ctx: &mut TextureCtx<'_>, t: &TextureRef) -> Option<TextureInput> {
     }
 }
 
+/// CodeWalker skips the textures named "blank" (`BasicShader.SetGeomVars`).
+fn is_blank(t: &TextureRef) -> bool {
+    ref_hash(t) == joaat_lower("blank") || ref_name(t).eq_ignore_ascii_case("blank")
+}
+
 fn param_f32(sh: &ShaderFx, name: &str) -> Option<f32> {
     sh.parameters_list.vector_by_name(name).map(|v| v.x)
 }
@@ -225,12 +232,21 @@ pub fn apply(
         || name.starts_with("decal");
     let billboard = name.contains("trees_lod2");
     let water = kind == MaterialKind::Water;
+    // BasicShader: the second diffuse layer (not for the terrain and water shaders)
+    let diffuse2_ref = (kind != MaterialKind::Terrain && !water)
+        .then(|| {
+            pl.texture_by_name("DiffuseSampler2")
+                .or_else(|| pl.texture_by_name("DiffuseExtraSampler"))
+        })
+        .flatten()
+        .filter(|t| !is_blank(t));
     if kind != MaterialKind::Terrain
         && palette_ref.is_none()
         && !emissive
         && !decal
         && !billboard
         && !water
+        && diffuse2_ref.is_none()
     {
         return;
     }
@@ -270,6 +286,9 @@ pub fn apply(
     }
     if let Some(t) = pl.texture_by_name("SpecSampler") {
         ext.specular = tex_input(tex, t);
+    }
+    if let Some(t) = diffuse2_ref {
+        ext.diffuse2 = tex_input(tex, t);
     }
     if let Some(t) = palette_ref {
         ext.tint_palette = tex_input(tex, t);

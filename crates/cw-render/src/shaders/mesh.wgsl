@@ -2,7 +2,8 @@
 
 struct Material {
     tint: vec4<f32>,
-    // x: alpha cutoff (< 0 = none), y: normal map mode (0 none, 1 rgb, 2 rg), zw unused
+    // x: alpha test (pixels whose diffuse alpha is at or below it are discarded; < 0 = none),
+    // y: normal map mode (0 none, 1 rgb, 2 rg), zw unused
     params: vec4<f32>,
 }
 
@@ -107,14 +108,17 @@ fn mesh_surface(in: VsOut, front: bool) -> Surface {
     var s: Surface;
     s.base = base;
     s.n = n;
-    s.cut = mtl.params.x >= 0.0 && base.a < mtl.params.x;
+    // CodeWalker BasicPS: `if ((IsDecal == 0) && (c.a <= 0.33)) discard;` on the texture alpha
+    // (the opaque and cutout buckets; no texture: no test)
+    s.cut = mtl.params.x >= 0.0 && albedo.a <= mtl.params.x;
     return s;
 }
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let s = mesh_surface(in, front);
-    if (s.cut) {
+    // (the vertex normals view samples no texture: no alpha test)
+    if (s.cut && g.params.x < 1.5) {
         discard;
     }
     let base = s.base;
@@ -122,11 +126,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
 
     var rgb = base.rgb;
     let shading = g.params.x;
+    let geo = normalize(in.normal);
+    let view = normalize(g.camera_pos.xyz - in.world_pos);
     if (shading < 0.5) {
-        let view = normalize(g.camera_pos.xyz - in.world_pos);
-        rgb = surface_light(base.rgb, n, normalize(in.normal), in.world_pos, view, in.colour, 0.0, 0.0);
+        rgb = surface_light(base.rgb, n, geo, in.world_pos, view, in.colour, 0.0, 0.0);
     } else if (shading > 1.5) {
-        rgb = n * 0.5 + vec3<f32>(0.5);
+        // vertex normals view, lit like CodeWalker's BasicPS RenderMode 1 (vertex normal, no
+        // specular)
+        rgb = surface_light(normals_colour(geo), select(-geo, geo, front), geo, in.world_pos, view, in.colour, 0.0, 0.0);
     }
     if (in.selected > 0.5) {
         rgb = selected_tint(rgb);
@@ -139,8 +146,25 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
 @fragment
 fn fs_gbuffer(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
     let s = mesh_surface(in, front);
+    let geo = normalize(in.normal);
+    if (g.params.x > 1.5) {
+        // vertex normals view (BasicPS_Deferred RenderMode 1: no texture, so no alpha test)
+        return gbuffer_out(normals_colour(geo), select(-geo, geo, front), geo, in.colour, 0.0, 0.0, in.selected);
+    }
     if (s.cut) {
         discard;
     }
-    return gbuffer_out(s.base.rgb, s.n, normalize(in.normal), in.colour, 0.0, 0.0, in.selected);
+    return gbuffer_out(s.base.rgb, s.n, geo, in.colour, 0.0, 0.0, in.selected);
+}
+
+// Deferred shading: an alpha blended mesh blended into the G-buffer by its alpha (CodeWalker's
+// alpha and glass batches, BasicPS_Deferred with the alpha blend state).
+@fragment
+fn fs_gbuffer_blend(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
+    let s = mesh_surface(in, front);
+    if (g.params.x > 1.5) {
+        let geo = normalize(in.normal);
+        return gbuffer_blend(normals_colour(geo), select(-geo, geo, front), in.colour, 0.0, 0.0, in.colour.a);
+    }
+    return gbuffer_blend(s.base.rgb, s.n, in.colour, 0.0, 0.0, s.base.a);
 }

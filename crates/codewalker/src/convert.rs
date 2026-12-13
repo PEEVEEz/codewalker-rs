@@ -585,7 +585,7 @@ fn mesh_input_plain(mesh: &MeshData, material: MaterialInput) -> MeshInput {
         } else {
             Vec::new()
         },
-        uvs1: if material.ext.as_ref().is_some_and(|e| e.is_terrain())
+        uvs1: if material.ext.as_ref().is_some_and(|e| e.needs_uv1())
             && mesh.texcoords[1].len() == n
         {
             mesh.texcoords[1].clone()
@@ -686,6 +686,7 @@ fn texture_slots(m: &mut MaterialInput) -> Vec<&mut TextureInput> {
         v.extend(e.layer_normals.iter_mut().flatten());
         v.extend(e.lookup.as_mut());
         v.extend(e.livery.as_mut());
+        v.extend(e.diffuse2.as_mut());
         if let Some(w) = e.water.as_mut() {
             v.extend(w.foam.as_mut());
             v.extend(w.flow.as_mut());
