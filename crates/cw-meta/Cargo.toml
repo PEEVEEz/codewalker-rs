@@ -1,0 +1,20 @@
+[package]
+name = "cw-meta"
+description = "Meta, PSO and RBF formats, XML conversion, YMAP/YTYP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+cw-resource.workspace = true
+cw-rpf.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+roxmltree = "0.21"
+flate2.workspace = true
+
+[dev-dependencies]
+cw-crypto.workspace = true
+dirs = "6"

@@ -1,0 +1,19 @@
+[package]
+name = "cw-formats"
+description = "Other GTA V formats: YND paths, YNV navmeshes, GXT2 text, cache files, heightmaps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+cw-resource.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+roxmltree = "0.21.2"
+cw-crypto.workspace = true
+cw-meta.workspace = true
+
+[dev-dependencies]
+cw-rpf.workspace = true

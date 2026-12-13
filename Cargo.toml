@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/PEEVEEz/codewalker-rs"
+
+[workspace.dependencies]
+cw-core = { path = "crates/cw-core" }
+cw-crypto = { path = "crates/cw-crypto" }
+cw-rpf = { path = "crates/cw-rpf" }
+cw-resource = { path = "crates/cw-resource" }
+cw-meta = { path = "crates/cw-meta" }
+cw-formats = { path = "crates/cw-formats" }
+cw-world = { path = "crates/cw-world" }
+cw-render = { path = "crates/cw-render" }
+thiserror = "2"
+glam = { version = "0.30", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+rayon = "1"
+flate2 = "1"
+parking_lot = "0.12"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

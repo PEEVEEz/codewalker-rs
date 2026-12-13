@@ -1,0 +1,48 @@
+[package]
+name = "codewalker"
+description = "CodeWalker desktop app: RPF explorer, model viewer and world view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+cw-crypto.workspace = true
+cw-rpf.workspace = true
+cw-resource.workspace = true
+cw-meta.workspace = true
+cw-formats.workspace = true
+cw-render.workspace = true
+cw-world.workspace = true
+log.workspace = true
+glam.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+egui_extras = { version = "0.38", default-features = false }
+egui_dock = "0.23"
+rfd = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+env_logger = "0.11"
+crossbeam-channel = "0.5"
+roxmltree = "0.21"
+flate2.workspace = true
+gilrs = "0.11"
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Memory",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
