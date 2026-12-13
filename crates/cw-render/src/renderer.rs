@@ -80,9 +80,10 @@ pub enum Shading {
     /// Sun + hemisphere ambient.
     #[default]
     Lit,
-    /// Flat albedo only.
+    /// Flat albedo only (deferred shading too: the G-buffer albedo, no light passes).
     Unlit,
-    /// World space normals as colour.
+    /// World space vertex normals as colour, lit like the other surfaces (CodeWalker's "Vertex
+    /// normals" render mode: vertex normal, no normal map, no specular, no alpha test).
     Normals,
 }
 
@@ -1157,11 +1158,7 @@ impl Renderer {
             Some(t) if t.format == TexFormat::Bc5 => 2.0,
             Some(_) => 1.0,
         };
-        let cutoff = if mat.alpha_mode == AlphaMode::Cutout {
-            0.5
-        } else {
-            -1.0
-        };
+        let cutoff = alpha_test(mat.alpha_mode);
         let uniform = MaterialUniform {
             tint: mat.tint,
             params: [cutoff, normal_mode, 0.0, 0.0],
@@ -1332,7 +1329,7 @@ impl Renderer {
             blend: if key.blend { Some(ALPHA_BLEND) } else { None },
             write_mask: wgpu::ColorWrites::COLOR,
         })];
-        let gbuffer = deferred::gbuffer_targets();
+        let gbuffer = deferred::gbuffer_targets_for(key.blend);
         let p = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1364,7 +1361,11 @@ impl Renderer {
                 multisample: multisample(),
                 fragment: Some(wgpu::FragmentState {
                     module: &self.mesh_shader,
-                    entry_point: Some(if key.gbuffer { "fs_gbuffer" } else { "fs_main" }),
+                    entry_point: Some(match (key.gbuffer, key.blend) {
+                        (false, _) => "fs_main",
+                        (true, false) => "fs_gbuffer",
+                        (true, true) => "fs_gbuffer_blend",
+                    }),
                     compilation_options: Default::default(),
                     targets: if key.gbuffer { &gbuffer } else { &colour },
                 }),
@@ -1547,12 +1548,19 @@ impl Renderer {
         self.debug_pipeline(DebugKind::Lines);
         self.debug_pipeline(DebugKind::OverlayLines);
         self.debug_pipeline(DebugKind::Triangles);
-        // render modes (render_modes.rs): may switch off variants / deferred lights for the frame
-        let rm = self.rm_begin(opts, &batches, &blended, line_list, polygon_line);
+        // deferred shading (deferred.rs): the meshes go into the G-buffer instead
+        let deferred_on = self.deferred_wanted(opts);
+        // render modes (render_modes.rs): may switch off variants for the frame
+        let rm = self.rm_begin(
+            opts,
+            &batches,
+            &blended,
+            line_list,
+            polygon_line,
+            deferred_on,
+        );
         let rm_on = rm.on;
-        // deferred shading (deferred.rs): the opaque meshes go into the G-buffer instead
-        self.deferred_prepare(opts, rm_on, &frustum, &view_proj, eye, &mut stats);
-        let deferred_on = self.deferred.on();
+        self.deferred_prepare(opts, deferred_on, &frustum, &view_proj, eye, &mut stats);
         if !batches.is_empty() {
             self.mesh_pipeline(MeshKey {
                 gbuffer: deferred_on,
@@ -1560,7 +1568,10 @@ impl Renderer {
             });
         }
         if !blended.is_empty() {
-            self.mesh_pipeline(key(true));
+            self.mesh_pipeline(MeshKey {
+                gbuffer: deferred_on,
+                ..key(true)
+            });
         }
         self.fx_prepare(opts.backface_cull, polygon_line, deferred_on);
         self.env_prepare();
@@ -1586,13 +1597,16 @@ impl Renderer {
             t.mark(&mut enc, "shadows");
         }
         laps.lap("record shadows");
-        let mut gbuffer_variants = 0;
+        let mut gbuffer_fx = crate::fx::FxStats::default();
         if deferred_on {
-            gbuffer_variants = self.deferred_encode_gbuffer(
+            gbuffer_fx = self.deferred_encode_gbuffer(
                 &mut enc,
                 target,
                 &batches,
-                opts.backface_cull,
+                &blended,
+                blend_start,
+                opts,
+                rm_on,
                 &mut stats,
             );
             if let Some(t) = &mut timer {
@@ -1605,7 +1619,7 @@ impl Renderer {
             }
         }
         {
-            // forward: the whole scene; deferred: what is not in the G-buffer, over the lit
+            // forward: the whole scene; deferred: the light sprites and overlays over the lit
             // G-buffer colour and depth
             let (colour_load, depth_load) = if deferred_on {
                 (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
@@ -1646,7 +1660,7 @@ impl Renderer {
             }
 
             let instance_buf = self.instance_buf.get();
-            if rm_on {
+            if rm_on && !deferred_on {
                 self.rm_draw(
                     &mut pass,
                     &batches,
@@ -1654,6 +1668,7 @@ impl Renderer {
                     blend_start,
                     opts,
                     polygon_line,
+                    false,
                     false,
                     &mut stats,
                 );
@@ -1686,29 +1701,12 @@ impl Renderer {
                     }
                 }
             }
-            // deferred: drawable water, grass and water before the blended meshes (CodeWalker's
-            // order: water before the alpha blended and glass buckets)
-            fx_stats = if deferred_on {
-                self.fx_draw(
-                    &mut pass,
-                    &batches,
-                    &blended,
-                    blend_start,
-                    opts.backface_cull,
-                    polygon_line,
-                    line_list,
-                    fx_glue::FxPhase::DeferredOpaque,
-                )
-            } else {
-                crate::fx::FxStats::default()
-            };
-
             if opts.show_grid {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.draw(0..3, 0..1);
             }
 
-            if rm_on {
+            if rm_on && !deferred_on {
                 self.rm_draw(
                     &mut pass,
                     &batches,
@@ -1717,11 +1715,13 @@ impl Renderer {
                     opts,
                     polygon_line,
                     true,
+                    false,
                     &mut stats,
                 );
             }
             // blended meshes, back to front
-            if let (Some(ibuf), false) = (instance_buf, blended.is_empty() || rm_on) {
+            if let (Some(ibuf), false) = (instance_buf, blended.is_empty() || rm_on || deferred_on)
+            {
                 pass.set_pipeline(&self.mesh_pipelines[&key(true)]);
                 pass.set_vertex_buffer(1, ibuf.slice(..));
                 stats.pipeline_sets += 1;
@@ -1742,8 +1742,9 @@ impl Renderer {
                 }
             }
 
-            // world effects: material variants, grass, water, lights (fx_glue.rs)
-            let more = self.fx_draw(
+            // world effects: material variants, grass, water, lights (fx_glue.rs); deferred: only
+            // the light sprites, the rest is in the G-buffer
+            fx_stats = self.fx_draw(
                 &mut pass,
                 &batches,
                 &blended,
@@ -1752,18 +1753,17 @@ impl Renderer {
                 polygon_line,
                 line_list,
                 if deferred_on {
-                    fx_glue::FxPhase::DeferredBlend
+                    fx_glue::FxPhase::DeferredLights
                 } else {
                     fx_glue::FxPhase::All
                 },
             );
-            fx_stats.add(&more);
             stats.draw_calls += fx_stats.draw_calls;
-            // the variants drawn into the G-buffer (already in `stats`)
-            fx_stats.variant_meshes += gbuffer_variants;
             stats.pipeline_sets += fx_stats.pipeline_sets;
             stats.bind_group_sets += fx_stats.bind_group_sets;
             stats.buffer_sets += fx_stats.buffer_sets;
+            // the effects drawn into the G-buffer (already in `stats`)
+            fx_stats.add(&gbuffer_fx);
 
             if have_tris && let Some(buf) = self.tri_buf.get() {
                 pass.set_pipeline(&self.debug_pipelines[&DebugKind::Triangles]);
@@ -1873,6 +1873,19 @@ impl Renderer {
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
     }
 }
+
+/// CodeWalker's `BasicPS` alpha test: the meshes of its opaque and cutout buckets
+/// (`IsDecal == 0`) discard the pixels whose diffuse texture alpha is at or below 0.33; the alpha
+/// blended / glass / decal buckets (`IsDecal == 1`) are blended instead. `< 0` = no test.
+pub(crate) fn alpha_test(mode: AlphaMode) -> f32 {
+    match mode {
+        AlphaMode::Opaque | AlphaMode::Cutout => ALPHA_TEST,
+        AlphaMode::Blend => -1.0,
+    }
+}
+
+/// The alpha test threshold of [`alpha_test`].
+pub(crate) const ALPHA_TEST: f32 = 0.33;
 
 /// The background colour of the scene target.
 fn clear_colour(opts: &ViewOptions) -> wgpu::Color {

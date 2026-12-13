@@ -484,6 +484,14 @@ fn perf_bench() {
     if let Ok(v) = std::env::var("CW_BENCH_DEFERRED") {
         b.world.env.options.deferred = v != "0";
     }
+    // CW_BENCH_RENDER_MODE: index of the "Render mode" combo (2 = vertex normals, 4 = vertex
+    // colour 1 ...; in memory only)
+    if let Some(m) = std::env::var("CW_BENCH_RENDER_MODE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        b.world.panel.opts.render_mode = m;
+    }
     // CW_BENCH_GPU_UNLIMITED=1: no GPU memory limits (no evictions, renders compare with runs
     // from before the limits existed)
     if std::env::var("CW_BENCH_GPU_UNLIMITED").is_ok_and(|v| v != "0") {

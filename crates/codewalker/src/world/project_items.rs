@@ -31,9 +31,6 @@ pub struct ProjectWorldItems {
     pub audio: Arc<AudioZones>,
     /// Name hashes of the project's audio files (the game placements of these files are hidden).
     pub audio_files: HashSet<u32>,
-    /// Scenario points of the project's entity overrides (entity position + point offset), as
-    /// `(entity position, point position, heading)`. The region parser ignores these on purpose.
-    pub override_points: Vec<(Vec3, Vec3, f32)>,
 }
 
 impl std::fmt::Debug for ProjectWorldItems {
@@ -162,15 +159,6 @@ pub fn build(
     let mut out = ProjectWorldItems::default();
     for (stem, y) in scenarios {
         let mut y = (*y).clone();
-        for e in &y.entity_overrides {
-            for p in &e.points {
-                let q = p.offset_rotation;
-                let heading =
-                    (2.0 * (q.w * q.z + q.x * q.y)).atan2(1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-                out.override_points
-                    .push((e.position, e.position + p.offset_position, heading));
-            }
-        }
         let def = region_def(stem, y.extents());
         if let Some(r) = y.to_region(def) {
             out.scenarios.push(Arc::new(r));

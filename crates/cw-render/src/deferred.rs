@@ -125,7 +125,7 @@ const GB_FORMATS: [wgpu::TextureFormat; 3] = [
 ];
 
 /// Colour targets of the G-buffer pipelines (`fs_gbuffer` of `mesh.wgsl` / `materials.wgsl`).
-pub(super) fn gbuffer_targets() -> [Option<wgpu::ColorTargetState>; 3] {
+pub(crate) fn gbuffer_targets() -> [Option<wgpu::ColorTargetState>; 3] {
     GB_FORMATS.map(|format| {
         Some(wgpu::ColorTargetState {
             format,
@@ -133,6 +133,59 @@ pub(super) fn gbuffer_targets() -> [Option<wgpu::ColorTargetState>; 3] {
             write_mask: wgpu::ColorWrites::ALL,
         })
     })
+}
+
+/// Colour targets of the pipelines that blend a surface into the G-buffer (`fs_gbuffer_blend`
+/// etc.): like CodeWalker's `bsDefault` on every G-buffer target, the colour channels are blended
+/// by the target's own output alpha and the stored alpha is kept (it holds data of the opaque
+/// surface below, see `GBufferOut` in `common.wgsl`).
+pub(crate) fn gbuffer_blend_targets() -> [Option<wgpu::ColorTargetState>; 3] {
+    GB_FORMATS.map(|format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(GBUFFER_BLEND),
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    })
+}
+
+/// Colour targets of the alpha to coverage pipelines (grass): written like an opaque surface on
+/// the covered samples, except the albedo alpha (the coverage alpha, not the selection flag).
+pub(crate) fn gbuffer_coverage_targets() -> [Option<wgpu::ColorTargetState>; 3] {
+    let mut t = GB_FORMATS.map(|format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    });
+    if let Some(a) = &mut t[0] {
+        a.write_mask = wgpu::ColorWrites::COLOR;
+    }
+    t
+}
+
+/// The G-buffer blend state (see [`gbuffer_blend_targets`]).
+pub(crate) const GBUFFER_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Colour targets of a G-buffer pipeline: opaque or blended.
+pub(crate) fn gbuffer_targets_for(blend: bool) -> [Option<wgpu::ColorTargetState>; 3] {
+    if blend {
+        gbuffer_blend_targets()
+    } else {
+        gbuffer_targets()
+    }
 }
 
 /// Format of the depth bounds texture.
@@ -206,8 +259,6 @@ pub(super) struct DeferredGpu {
     lights: Vec<DeferredLight>,
     /// Lights to draw this frame.
     active: u32,
-    /// The frame is drawn deferred (see [`Renderer::deferred_prepare`]).
-    on: bool,
 }
 
 impl DeferredGpu {
@@ -390,7 +441,6 @@ impl DeferredGpu {
             light_buf: DynBuffer::new("cw deferred lights", wgpu::BufferUsages::VERTEX),
             lights: Vec::new(),
             active: 0,
-            on: false,
         }
     }
 }
@@ -403,11 +453,6 @@ impl DeferredGpu {
         std::mem::swap(&mut self.read_layout, &mut fresh.read_layout);
         std::mem::swap(&mut self.bounds_pipeline, &mut fresh.bounds_pipeline);
         std::mem::swap(&mut self.bounds_layout, &mut fresh.bounds_layout);
-    }
-
-    /// The frame is drawn deferred (set by [`Renderer::deferred_prepare`]).
-    pub(super) fn on(&self) -> bool {
-        self.on
     }
 }
 
@@ -424,31 +469,32 @@ impl Renderer {
         &self.deferred.lights
     }
 
-    /// Whether the frame is drawn deferred: the environment has deferred shading on, the shading
-    /// is lit, and neither wireframe nor a debug render mode (`rm_on`, drawn forward and unlit
-    /// like CodeWalker's forward `BasicPS`) is shown.
-    fn deferred_wanted(&self, opts: &ViewOptions, rm_on: bool) -> bool {
+    /// Whether the frame is drawn deferred: the environment has deferred shading on and no
+    /// wireframe is shown. Like CodeWalker, every shading and render mode goes through the
+    /// G-buffer: the render modes and the vertex normals view are lit by the light passes,
+    /// unlit shading shows the albedo.
+    pub(super) fn deferred_wanted(&self, opts: &ViewOptions) -> bool {
         let Some(env) = self.env.env.as_ref() else {
             return false;
         };
-        env.deferred && opts.shading == super::Shading::Lit && !opts.wireframe && !rm_on
+        env.deferred && !opts.wireframe
     }
 
-    /// Decide whether this frame is drawn deferred and upload its parameters and lights. Call
+    /// Upload the parameters and lights of a deferred frame (`on`, see
+    /// [`Renderer::deferred_wanted`]; unlit shading draws no lights). Call
     /// before recording. Only the lights whose bounds touch the view frustum are drawn: the
     /// others cannot reach a visible surface.
     pub(super) fn deferred_prepare(
         &mut self,
         opts: &ViewOptions,
-        rm_on: bool,
+        on: bool,
         frustum: &crate::aabb::Frustum,
         view_proj: &glam::Mat4,
         eye: Vec3,
         stats: &mut super::FrameStats,
     ) {
         self.deferred.active = 0;
-        self.deferred.on = self.deferred_wanted(opts, rm_on);
-        if !self.deferred.on {
+        if !on {
             return;
         }
         // camera relative inverse view-projection, in double precision: world positions far from
@@ -459,6 +505,9 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.deferred.params_buf, 0, bytemuck::bytes_of(&params));
+        if opts.shading == super::Shading::Unlit {
+            return;
+        }
         let raws: Vec<LightRaw> = self
             .deferred
             .lights
@@ -487,18 +536,26 @@ impl Renderer {
         }
     }
 
-    /// The G-buffer pass: the opaque and cutout meshes of `batches` (plain meshes with the mesh
-    /// shader, material variants with theirs; drawable water stays forward) into the target's
-    /// G-buffer and depth buffer. Needs the instance buffer of the frame. Returns the material
-    /// variant meshes drawn.
+    /// The G-buffer pass, in CodeWalker's order (`ShaderManager.RenderQueued` with
+    /// `DefScene.SetGBuffers`): the opaque and cutout meshes of `batches` (plain meshes with the
+    /// mesh shader, material variants with theirs, or the render mode pipelines), then blended
+    /// over them the decals, grass, water and the alpha blended / glass meshes of `blended`, back
+    /// to front (see [`Renderer::fx_draw_gbuffer_blended`]). Everything a light can reach is in
+    /// the G-buffer, so the light passes light it all. Returns the statistics of the effects
+    /// drawn (already counted in `stats`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn deferred_encode_gbuffer(
         &self,
         enc: &mut wgpu::CommandEncoder,
         target: &RenderTarget,
         batches: &[(ModelId, u32, u32)],
-        cull: bool,
+        blended: &[(f32, ModelId, super::InstanceRaw)],
+        blend_start: u32,
+        opts: &ViewOptions,
+        rm_on: bool,
         stats: &mut super::FrameStats,
-    ) -> u32 {
+    ) -> crate::fx::FxStats {
+        let cull = opts.backface_cull;
         let gb = target
             .deferred
             .gbuffer
@@ -534,42 +591,70 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let Some(ibuf) = self.instance_buf.get() else {
-            return 0;
-        };
         pass.set_bind_group(0, &self.globals_bg, &[]);
         stats.bind_group_sets += 1;
         let calls_before = stats.draw_calls;
-        // plain meshes
-        if let Some(pipeline) = self.mesh_pipelines.get(&super::MeshKey {
-            blend: false,
-            cull,
-            polygon_line: false,
-            line_list: false,
-            gbuffer: true,
-        }) {
-            pass.set_pipeline(pipeline);
-            pass.set_vertex_buffer(1, ibuf.slice(..));
-            stats.pipeline_sets += 1;
-            stats.buffer_sets += 1;
-            let mut bound = super::BoundGeometry::default();
-            for &(mid, first, n) in batches {
-                let Some(model) = self.models.get(&mid) else {
-                    continue;
-                };
-                for mesh in model
-                    .meshes
-                    .iter()
-                    .filter(|m| m.alpha_mode != AlphaMode::Blend && !self.fx_owns(m, false))
-                {
-                    super::draw_mesh(&mut pass, &mut bound, mesh, first..first + n, false, stats);
+        let mut fx = crate::fx::FxStats::default();
+        if rm_on {
+            // render modes: their own pipelines for every mesh (the variants are off)
+            self.rm_draw(
+                &mut pass,
+                batches,
+                blended,
+                blend_start,
+                opts,
+                false,
+                false,
+                true,
+                stats,
+            );
+        } else if let Some(ibuf) = self.instance_buf.get() {
+            // plain meshes
+            if let Some(pipeline) = self.mesh_pipelines.get(&super::MeshKey {
+                blend: false,
+                cull,
+                polygon_line: false,
+                line_list: false,
+                gbuffer: true,
+            }) {
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(1, ibuf.slice(..));
+                stats.pipeline_sets += 1;
+                stats.buffer_sets += 1;
+                let mut bound = super::BoundGeometry::default();
+                for &(mid, first, n) in batches {
+                    let Some(model) = self.models.get(&mid) else {
+                        continue;
+                    };
+                    for mesh in model
+                        .meshes
+                        .iter()
+                        .filter(|m| m.alpha_mode != AlphaMode::Blend && !self.fx_owns(m, false))
+                    {
+                        super::draw_mesh(
+                            &mut pass,
+                            &mut bound,
+                            mesh,
+                            first..first + n,
+                            false,
+                            stats,
+                        );
+                    }
                 }
             }
+            // material variants (terrain, tint, specular, emissive, billboards)
+            fx.variant_meshes += self.fx_draw_gbuffer(&mut pass, batches, ibuf, cull, stats);
         }
-        // material variants (terrain, tint, specular, emissive, billboards)
-        let variants = self.fx_draw_gbuffer(&mut pass, batches, ibuf, cull, stats);
+        // decals, grass, water, alpha blended and glass meshes blended into the G-buffer
+        let more =
+            self.fx_draw_gbuffer_blended(&mut pass, blended, blend_start, opts, rm_on, stats);
+        stats.draw_calls += more.draw_calls;
+        stats.pipeline_sets += more.pipeline_sets;
+        stats.bind_group_sets += more.bind_group_sets;
+        stats.buffer_sets += more.buffer_sets;
+        fx.add(&more);
         stats.gbuffer_draw_calls += stats.draw_calls - calls_before;
-        variants
+        fx
     }
 
     /// The scene colour pass of a deferred frame: sky and clouds, the directional light of the

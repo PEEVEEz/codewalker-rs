@@ -554,21 +554,6 @@ impl Overlays {
                 }
                 self.frame.scenario_regions = regions;
             }
-            if o.scenarios
-                && let Some(pr) = &self.frame.project
-            {
-                for &(ent, pos, heading) in &pr.world_items.override_points {
-                    if (pos - c.cam).length() > 400.0 {
-                        continue;
-                    }
-                    let col = [255, 120, 220, 255];
-                    let d = Vec3::new(heading.cos(), heading.sin(), 0.0);
-                    scene.add_line(ent, pos, [255, 120, 220, 110]);
-                    scene.add_line(pos, pos + Vec3::Z * 1.5, col);
-                    scene.add_line(pos + Vec3::Z * 0.75, pos + Vec3::Z * 0.75 + d * 1.2, col);
-                    cross_lines(scene, pos, 0.25, col);
-                }
-            }
         }
         if need_pop {
             let rpf = c.cache.rpf().clone();
@@ -944,6 +929,11 @@ fn draw_trains(scene: &mut Scene, tracks: &[TrainTrack]) {
     }
 }
 
+/// Heading (yaw) of the `offsetRotation` quaternion of an entity override point.
+pub fn entity_point_heading(q: glam::Vec4) -> f32 {
+    (2.0 * (q.w * q.z + q.x * q.y)).atan2(1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+}
+
 fn draw_scenarios(scene: &mut Scene, r: &ScenarioRegion, cam: Vec3) {
     for p in &r.points {
         if (p.position - cam).length() > 400.0 {
@@ -962,6 +952,20 @@ fn draw_scenarios(scene: &mut Scene, r: &ScenarioRegion, cam: Vec3) {
             col,
         );
         cross_lines(scene, p.position, 0.25, col);
+    }
+    // points of entity overrides: a line to their entity, then the point like the others
+    for e in &r.entity_points {
+        let pos = e.position;
+        if (pos - cam).length() > 400.0 {
+            continue;
+        }
+        let col = [255, 120, 220, 255];
+        let heading = entity_point_heading(e.rotation);
+        let d = Vec3::new(heading.cos(), heading.sin(), 0.0);
+        scene.add_line(e.entity_position, pos, [255, 120, 220, 110]);
+        scene.add_line(pos, pos + Vec3::Z * 1.5, col);
+        scene.add_line(pos + Vec3::Z * 0.75, pos + Vec3::Z * 0.75 + d * 1.2, col);
+        cross_lines(scene, pos, 0.25, col);
     }
     for c in &r.clusters {
         if (c.centre - cam).length() < 400.0 {

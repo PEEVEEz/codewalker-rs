@@ -67,10 +67,11 @@ fn vs_cutout(in: VsIn) -> VsOut {
     return out;
 }
 
+// CodeWalker ShadowPS: `if ((IsDecal == 0) && (c.a <= 0.33)) discard;`
 @fragment
 fn fs_cutout(in: VsOut) {
     let a = textureSample(diffuse_tex, samp, in.uv).a * mtl.tint.a * in.alpha;
-    if (mtl.params.x >= 0.0 && a < mtl.params.x) {
+    if (mtl.params.x >= 0.0 && a <= mtl.params.x) {
         discard;
     }
 }

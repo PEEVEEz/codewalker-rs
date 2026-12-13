@@ -73,21 +73,48 @@ fn ripple_normal(world: vec3<f32>, v2w: f32) -> vec3<f32> {
                            wg.ripple.x, wg.ripple.y, wg.ripple.z);
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+// Colour (fog texture or the default colour) and ripple normal of a water quad fragment.
+struct WaterSurface {
+    c: vec4<f32>,
+    norm: vec3<f32>,
+}
+
+fn water_surface(in: VsOut) -> WaterSurface {
     // all texture reads happen in uniform control flow
     let fogtc0 = clamp((in.world_pos.xy - wg.fog.xy) * wg.fog.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     let fogtc = vec2<f32>(fogtc0.x, 1.0 - fogtc0.y);
     let fog = textureSample(water_fog, water_samp, fogtc);
 
-    var c = vec4<f32>(pow(wg.colour.rgb, vec3<f32>(2.2)), wg.colour.w);
+    var s: WaterSurface;
+    s.c = vec4<f32>(pow(wg.colour.rgb, vec3<f32>(2.2)), wg.colour.w);
     if (wg.flags.y > 0.5) {
-        c = vec4<f32>(fog.rgb, 0.9);
+        s.c = vec4<f32>(fog.rgb, 0.9);
     }
-    var norm = vec3<f32>(0.0, 0.0, 1.0);
+    s.norm = vec3<f32>(0.0, 0.0, 1.0);
     if (wg.flags.x > 0.5) {
-        norm = ripple_normal(in.world_pos, in.value);
+        s.norm = ripple_normal(in.world_pos, in.value);
     }
+    return s;
+}
+
+// Deferred shading (CodeWalker WaterPS_Deferred): the water blended into the G-buffer by its
+// alpha, lit by the light passes with the natural ambient only (Irradiance (1, 0)) and the water
+// specular intensity. The vertex normals view shows the ripple normal.
+@fragment
+fn fs_gbuffer(in: VsOut) -> GBufferOut {
+    let s = water_surface(in);
+    var rgb = s.c.rgb;
+    if (g.params.x > 1.5) {
+        rgb = s.norm * 0.5 + vec3<f32>(0.5);
+    }
+    return gbuffer_blend(rgb, s.norm, vec4<f32>(1.0, 0.0, 0.0, 1.0), wg.ripple.w, 0.0, s.c.a);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let s = water_surface(in);
+    let c = s.c;
+    let norm = s.norm;
 
     let incident = normalize(in.world_pos - g.camera_pos.xyz);
     let refl = normalize(reflect(incident, norm));

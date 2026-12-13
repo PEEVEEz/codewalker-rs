@@ -3,11 +3,12 @@
 //
 // group 1: the regular mesh material (tint/params uniform, diffuse, normal, sampler)
 // group 2: the extension (uniform, fx globals, spec, tint palette, 4 layers, lookup, 4 layer normals,
-//          livery)
+//          livery, second diffuse)
 
 struct Material {
     tint: vec4<f32>,
-    // x: alpha cutoff (< 0 = none), y: normal map mode (0 none, 1 rgb, 2 rg), zw unused
+    // x: alpha test (pixels whose diffuse alpha is at or below it are discarded; < 0 = none),
+    // y: normal map mode (0 none, 1 rgb, 2 rg), zw unused
     params: vec4<f32>,
 }
 
@@ -47,6 +48,8 @@ struct FxGlobals {
 @group(2) @binding(11) var layer2_nrm: texture_2d<f32>;
 @group(2) @binding(12) var layer3_nrm: texture_2d<f32>;
 @group(2) @binding(13) var livery_tex: texture_2d<f32>;
+// DiffuseSampler2 / DiffuseExtraSampler (BasicPS Colourmap2, texture coordinates 1)
+@group(2) @binding(14) var diffuse2_tex: texture_2d<f32>;
 
 const F_SPEC: u32 = 1u;
 const F_TINT: u32 = 2u;
@@ -62,6 +65,8 @@ const F_LAYER2: u32 = 1024u;
 const F_LAYER3: u32 = 2048u;
 const F_LIVERY: u32 = 4096u;
 const F_DIRT: u32 = 8192u;
+const F_DIFFUSE2: u32 = 16384u;
+const F_BILLBOARD: u32 = 32768u;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -222,7 +227,7 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
     let kind_terrain = (fl & F_TERRAIN) != 0u;
 
     // All sampling happens in uniform control flow.
-    let d = textureSample(diffuse_tex, samp, in.uv);
+    let d1 = textureSample(diffuse_tex, samp, in.uv);
     let nm = textureSample(normal_tex, samp, in.uv);
     let sm = textureSample(spec_tex, samp, in.uv);
     let c1 = textureSample(layer0_tex, samp, in.uv);
@@ -235,6 +240,19 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
     let b3 = textureSample(layer2_nrm, samp, in.uv);
     let b4 = textureSample(layer3_nrm, samp, in.uv);
     let lv = textureSample(livery_tex, samp, in.uv);
+    let d2 = textureSample(diffuse2_tex, samp, in.uv1);
+
+    // BasicPS: the second diffuse layer over the first by its alpha, before anything else
+    // (`c = c2.a * c2 + (1 - c2.a) * c`, EnableTexture 2+)
+    var d = d1;
+    if ((fl & F_DIFFUSE2) != 0u) {
+        d = d2.a * d2 + (1.0 - d2.a) * d1;
+    }
+    // the alpha the alpha test looks at (BasicPS c.a after the layers; no texture: none)
+    var tex_a = d.a;
+    if (g.params.z < 0.5) {
+        tex_a = 1.0;
+    }
 
     var base = d;
     var nrm_tex = nm;
@@ -265,6 +283,8 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
             tv = vec4<f32>(0.7, 0.7, 0.7, 1.0);
         }
         base = vec4<f32>(tv.rgb, 1.0);
+        // TerrainPS has no alpha test
+        tex_a = 1.0;
         if ((fl & F_LAYER_NORMALS) != 0u) {
             let n1 = b1 * (1.0 - m.b) + b2 * m.b;
             let n2 = b3 * (1.0 - m.b) + b4 * m.b;
@@ -278,6 +298,8 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
         var u = in.colour.b;
         if (ext.flags.y == 2u) {
             u = (round(d.a * 255.01) - 32.0) * 0.0078125;
+            // weapon palettes: the alpha was the palette column (BasicPS c.a = 1)
+            tex_a = 1.0;
         }
         let rows = max(ext.misc.x, 1.0);
         let tv = (in.tint_row + 0.5) / rows;
@@ -321,7 +343,13 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
     s.base = base;
     s.n = n;
     s.vc0 = vc0;
-    s.cut = mtl.params.x >= 0.0 && base.a < mtl.params.x;
+    // CodeWalker BasicPS: `if ((IsDecal == 0) && (c.a <= 0.33)) discard;` (opaque and cutout
+    // buckets), TreesLodPS (billboards): `if (c.a <= 0.25) discard;`
+    var test = mtl.params.x;
+    if (test >= 0.0 && (fl & F_BILLBOARD) != 0u) {
+        test = 0.25;
+    }
+    s.cut = test >= 0.0 && tex_a <= test;
     // specular (BasicPS: exp(refl . light * 10) lobe scaled by the spec map)
     s.spec = 0.0;
     if ((fl & F_SPEC) != 0u && ext.spec.x > 0.0) {
@@ -342,7 +370,8 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let s = variant_surface(in, front);
-    if (s.cut) {
+    // (the vertex normals view samples no texture: no alpha test)
+    if (s.cut && g.params.x < 1.5) {
         discard;
     }
     let base = s.base;
@@ -350,11 +379,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
 
     var rgb = base.rgb;
     let shading = g.params.x;
+    let geo = normalize(in.normal);
+    let view = normalize(g.camera_pos.xyz - in.world_pos);
     if (shading < 0.5) {
-        let view = normalize(g.camera_pos.xyz - in.world_pos);
-        rgb = surface_light(base.rgb, n, normalize(in.normal), in.world_pos, view, s.vc0, s.spec, s.emissive);
+        rgb = surface_light(base.rgb, n, geo, in.world_pos, view, s.vc0, s.spec, s.emissive);
     } else if (shading > 1.5) {
-        rgb = n * 0.5 + vec3<f32>(0.5);
+        // vertex normals view, lit like CodeWalker's BasicPS RenderMode 1 (vertex normal, no
+        // specular)
+        rgb = surface_light(normals_colour(geo), select(-geo, geo, front), geo, in.world_pos, view, s.vc0, 0.0, 0.0);
     }
     if (in.selected > 0.5) {
         rgb = selected_tint(rgb);
@@ -366,8 +398,33 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
 @fragment
 fn fs_gbuffer(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
     let s = variant_surface(in, front);
+    let geo = normalize(in.normal);
+    if (g.params.x > 1.5) {
+        // vertex normals view (BasicPS_Deferred / TerrainPS_Deferred RenderMode 1: no texture,
+        // so no alpha test)
+        return gbuffer_out(normals_colour(geo), select(-geo, geo, front), geo, s.vc0, 0.0, 0.0, in.selected);
+    }
     if (s.cut) {
         discard;
     }
-    return gbuffer_out(s.base.rgb, s.n, normalize(in.normal), s.vc0, s.spec, s.emissive, in.selected);
+    return gbuffer_out(s.base.rgb, s.n, geo, s.vc0, s.spec, s.emissive, in.selected);
+}
+
+// Deferred shading: a blended variant (decals, emissive alpha, glass ...) blended into the
+// G-buffer by its alpha (CodeWalker's decal, alpha and glass batches, BasicPS_Deferred).
+@fragment
+fn fs_gbuffer_blend(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
+    let s = variant_surface(in, front);
+    if (g.params.x > 1.5) {
+        let geo = normalize(in.normal);
+        var a = in.colour.a;
+        if ((ext.flags.x & F_DIRT) != 0u) {
+            a = 1.0;
+        }
+        return gbuffer_blend(normals_colour(geo), select(-geo, geo, front), s.vc0, 0.0, 0.0, a);
+    }
+    if (s.cut) {
+        discard;
+    }
+    return gbuffer_blend(s.base.rgb, s.n, s.vc0, s.spec, s.emissive, s.base.a);
 }

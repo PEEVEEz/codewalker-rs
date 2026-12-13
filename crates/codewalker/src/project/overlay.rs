@@ -44,6 +44,9 @@ pub struct Overlay {
     pub hide_gtav_map: bool,
     /// Extra lines (path nodes, train tracks, car generators, selection box).
     pub lines: Vec<(Vec3, Vec3, [u8; 4])>,
+    /// Positions of the distant lights of the project ymaps (by ymap name hash): the world view
+    /// moves the LOD light sprites of the game ymap of the same name there.
+    pub lod_light_positions: std::collections::HashMap<u32, Arc<Vec<Vec3>>>,
     /// Scenario regions and audio placements of the project files (world overlays and picking).
     pub world_items: crate::world::project_items::ProjectWorldItems,
 }

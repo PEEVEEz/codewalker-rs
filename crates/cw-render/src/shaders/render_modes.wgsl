@@ -7,7 +7,7 @@
 
 struct Material {
     tint: vec4<f32>,
-    params: vec4<f32>, // x: alpha cutoff (< 0 = none)
+    params: vec4<f32>, // x: alpha test (< 0 = none: the alpha blended meshes)
 }
 
 @group(1) @binding(0) var<uniform> mtl: Material;
@@ -103,8 +103,20 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+// The mode colour, alpha and normals of a fragment (forward and G-buffer outputs), like
+// CodeWalker's BasicPS with RenderMode 2..4 / 8: the texture is only sampled in the single
+// texture mode (EnableTexture), so only that mode has the alpha test (0.33, decals 0); the other
+// modes are opaque, decals take the vertex colour alpha (IsDecal 1).
+struct RmSurface {
+    base: vec3<f32>,
+    alpha: f32,
+    // vertex normal facing the viewer (lighting), and as interpolated
+    n: vec3<f32>,
+    geo: vec3<f32>,
+    cut: bool,
+}
+
+fn rm_surface(in: VsOut, front: bool) -> RmSurface {
     let kind = i32(mode.v.x + 0.5);
     let index = i32(mode.v.y + 0.5);
 
@@ -161,55 +173,79 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
         base = vec4<f32>(uv, 0.0, 1.0);
     }
 
-    // alpha like BasicPS: decals keep the texture alpha times the vertex colour alpha (drawn
-    // blended), everything else is alpha tested at 0.33 and opaque
     let decal = (ext.flags.x & F_DECAL) != 0u;
     let dirt = (ext.flags.x & F_DIRT) != 0u;
     var alpha = base.a;
-    if (kind != 0) {
-        alpha = diffuse.a;
-    }
-    if (dirt) {
-        // decal_dirt (BasicPS IsDecal 2): black, alpha from the DirtDecalMask channels
-        let m = ext.dirt_mask * vec4<f32>(srgb_encode(diffuse.rgb), diffuse.a);
-        alpha = clamp(m.r + m.g + m.b + m.a, 0.0, 1.0);
-        if (kind == 0) {
+    var cut = false;
+    if (kind == 0) {
+        if (dirt) {
+            // decal_dirt (BasicPS IsDecal 2): black, alpha from the DirtDecalMask channels
+            let m = ext.dirt_mask * vec4<f32>(srgb_encode(diffuse.rgb), diffuse.a);
+            alpha = clamp(m.r + m.g + m.b + m.a, 0.0, 1.0);
             base = vec4<f32>(0.0, 0.0, 0.0, alpha);
+        } else if (decal || mtl.params.x < 0.0) {
+            // decals and the alpha / glass buckets (IsDecal 1)
+            cut = alpha <= 0.0;
+        } else {
+            // the opaque and cutout buckets (IsDecal 0): alpha test, then opaque
+            cut = alpha <= mtl.params.x;
+            alpha = 1.0;
         }
+    } else {
+        alpha = 1.0;
     }
-    if (mtl.params.x >= 0.0 && alpha < mtl.params.x) {
-        discard;
-    }
-    if (decal && !dirt) {
+    if (!dirt && (decal || mtl.params.x < 0.0)) {
         alpha = alpha * in.colour.a;
-        if (alpha <= 0.0) {
-            discard;
-        }
-    } else if (kind == 0 && alpha <= 0.33) {
-        discard;
     }
 
-    var n = normalize(in.normal);
-    if (!front) {
-        n = -n;
+    var s: RmSurface;
+    s.base = base.rgb;
+    s.alpha = alpha;
+    s.geo = normalize(in.normal);
+    s.n = select(-s.geo, s.geo, front);
+    s.cut = cut;
+    return s;
+}
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let s = rm_surface(in, front);
+    if (s.cut) {
+        discard;
     }
-    var rgb = base.rgb;
+    var rgb = s.base;
     let shading = g.params.x;
     if (shading < 0.5) {
         let sun = g.sun_dir.xyz;
-        let ndl = max(dot(n, sun), 0.0) * csm_shadow(in.world_pos, normalize(in.normal));
-        let hemi = ambient_light(n.z, in.colour);
-        let fill = max(dot(n, -vec3<f32>(sun.x, sun.y, 0.0)), 0.0) * 0.08;
-        rgb = base.rgb * (hemi + g.sun_color.rgb * ndl + vec3<f32>(fill));
+        let ndl = max(dot(s.n, sun), 0.0) * csm_shadow(in.world_pos, s.geo);
+        let hemi = ambient_light(s.n.z, in.colour);
+        let fill = max(dot(s.n, -vec3<f32>(sun.x, sun.y, 0.0)), 0.0) * 0.08;
+        rgb = s.base * (hemi + g.sun_color.rgb * ndl + vec3<f32>(fill));
     }
     if (in.selected > 0.5) {
         rgb = mix(rgb, vec3<f32>(1.0, 0.55, 0.1), 0.35) + vec3<f32>(0.08, 0.03, 0.0);
     }
-    var a = 1.0;
-    if (decal) {
-        a = alpha * mtl.tint.a * in.tint.a;
-    } else if (kind != 0) {
-        a = diffuse.a * mtl.tint.a * in.tint.a;
+    return vec4<f32>(srgb_encode(rgb), s.alpha * mtl.tint.a * in.tint.a);
+}
+
+// Deferred shading: the mode colour into the G-buffer, lit by the light passes like CodeWalker's
+// BasicPS_Deferred render modes (vertex normal, no specular, vertex colour 0 as ambient
+// occlusion).
+@fragment
+fn fs_gbuffer(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
+    let s = rm_surface(in, front);
+    if (s.cut) {
+        discard;
     }
-    return vec4<f32>(srgb_encode(rgb), a);
+    return gbuffer_out(s.base, s.n, s.geo, in.colour, 0.0, 0.0, in.selected);
+}
+
+// Deferred shading: a blended mesh (decals, alpha, glass) blended into the G-buffer.
+@fragment
+fn fs_gbuffer_blend(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
+    let s = rm_surface(in, front);
+    if (s.cut) {
+        discard;
+    }
+    return gbuffer_blend(s.base, s.n, in.colour, 0.0, 0.0, s.alpha * mtl.tint.a * in.tint.a);
 }

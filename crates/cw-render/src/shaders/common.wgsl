@@ -152,22 +152,48 @@ fn oct_decode(e: vec2<f32>) -> vec3<f32> {
 
 // Deferred shading G-buffer (deferred.rs): what the directional light pass needs to light a
 // surface exactly like the forward shaders.
+//
+// Like CodeWalker's G-buffer the alpha channel of every target is the blend weight of the
+// surfaces blended into it (decals, alpha / glass, water: CodeWalker's BasicPS_Deferred /
+// WaterPS_Deferred outputs with its alpha blend state, the stored alpha kept). The opaque
+// surfaces (no blending) store data there instead, which the blended surfaces leave alone: the
+// selection flag and the interpolated vertex normal (shadow lookup offset only).
 struct GBufferOut {
     // rgb: linear albedo (sRGB target), a: selected
     @location(0) albedo: vec4<f32>,
-    // xy: shading normal, zw: interpolated vertex normal (octahedral)
+    // xy: shading normal (octahedral), z: emissive multiplier, w: vertex normal x (octahedral)
     @location(1) normal: vec4<f32>,
     // x: vertex colour 0 red (natural ambient), y: green (artificial ambient), z: specular
-    // intensity, w: emissive multiplier
+    // intensity, w: vertex normal y (octahedral)
     @location(2) params: vec4<f32>,
 }
 
+// An opaque surface (pipelines without blending).
 fn gbuffer_out(base: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, vc0: vec4<f32>, spec: f32, emissive: f32, selected: f32) -> GBufferOut {
     var o: GBufferOut;
+    let g2 = oct_encode(geo_n);
     o.albedo = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), select(0.0, 1.0, selected > 0.5));
-    o.normal = vec4<f32>(oct_encode(n), oct_encode(geo_n));
-    o.params = vec4<f32>(vc0.r, vc0.g, spec, emissive);
+    o.normal = vec4<f32>(oct_encode(n), emissive, g2.x);
+    o.params = vec4<f32>(vc0.r, vc0.g, spec, g2.y);
     return o;
+}
+
+// A surface blended over the G-buffer with weight `alpha` (pipelines with gbuffer_blend_targets:
+// colour channels blended, alpha channels kept).
+fn gbuffer_blend(base: vec3<f32>, n: vec3<f32>, vc0: vec4<f32>, spec: f32, emissive: f32, alpha: f32) -> GBufferOut {
+    var o: GBufferOut;
+    let a = clamp(alpha, 0.0, 1.0);
+    o.albedo = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+    o.normal = vec4<f32>(oct_encode(n), emissive, a);
+    o.params = vec4<f32>(vc0.r, vc0.g, spec, a);
+    return o;
+}
+
+// CodeWalker's vertex normals render mode (Shading::Normals) in the G-buffer: the vertex normal
+// as the colour, lit like any surface by the deferred light passes (BasicPS_Deferred
+// RenderMode 1: no normal map, no specular).
+fn normals_colour(geo_n: vec3<f32>) -> vec3<f32> {
+    return geo_n * 0.5 + vec3<f32>(0.5);
 }
 
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {

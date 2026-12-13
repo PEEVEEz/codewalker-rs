@@ -258,6 +258,26 @@ impl Default for WorldView {
     }
 }
 
+/// Project positions per distant lights ymap, and the moved lights by (ymap, index).
+type LightMoves = (HashMap<u32, Arc<Vec<Vec3>>>, HashMap<(u32, usize), Vec3>);
+
+/// The LOD light positions the world view shows instead of the game's: the distant lights of the
+/// project's ymaps and the lights moved with the widget (still being dragged or not yet reloaded).
+fn lod_light_moves(sel: &selection::SelectionState) -> LightMoves {
+    let project = crate::project::overlay::current()
+        .map(|o| o.lod_light_positions.clone())
+        .unwrap_or_default();
+    let moves = sel
+        .edited()
+        .iter()
+        .filter_map(|(r, t)| match r {
+            selection::ItemRef::LodLight { ymap, index } => Some(((*ymap, *index), t.position)),
+            _ => None,
+        })
+        .collect();
+    (project, moves)
+}
+
 /// Six frustum planes (`dot(n, p) + d >= 0` inside) from a reverse-Z view-projection matrix;
 /// the far plane is infinite (always passes).
 pub fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
@@ -749,6 +769,9 @@ impl WorldView {
         if !self.options.frozen {
             world.update(cam);
         }
+        // moved LOD lights (while dragging and from the project): their sprites follow
+        let (light_project, light_moves) = lod_light_moves(&self.sel);
+        world.set_light_moves(light_project, light_moves);
         laps.lap("world update");
         let vp = self.viewport.camera.view_proj(self.aspect);
         let o = &self.options;
@@ -979,6 +1002,7 @@ impl WorldView {
             primary_down: vi.primary_down,
             ctrl: vi.ctrl,
             shift: vi.shift,
+            clone_enabled: self.panel.project.has_project,
             world,
             cache,
             entities: &self.instance_entities,
