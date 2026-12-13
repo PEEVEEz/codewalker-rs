@@ -12,7 +12,9 @@ use glam::{Mat4, Vec3};
 
 use crate::aabb::{Aabb, Frustum, Ray};
 use crate::camera::Camera;
-use crate::input::{AlphaMode, MaterialInput, MeshInput, ModelInput, TexFormat, TextureInput};
+use crate::input::{
+    AlphaMode, MaterialInput, MeshExtras, MeshInput, ModelInput, TexFormat, TextureInput,
+};
 use crate::scene::{LineVertex, ModelId, Scene};
 use crate::texture::{self, GpuTexture};
 
@@ -170,6 +172,21 @@ pub struct FrameStats {
     pub buffer_sets: u32,
 }
 
+impl FrameStats {
+    /// Add the counters of a part of the frame recorded separately (`instances_*` and
+    /// `deferred_lights` are counted once per frame and not added).
+    fn add(&mut self, o: &FrameStats) {
+        self.draw_calls += o.draw_calls;
+        self.triangles += o.triangles;
+        self.shadow_draw_calls += o.shadow_draw_calls;
+        self.shadow_triangles += o.shadow_triangles;
+        self.gbuffer_draw_calls += o.gbuffer_draw_calls;
+        self.pipeline_sets += o.pipeline_sets;
+        self.bind_group_sets += o.bind_group_sets;
+        self.buffer_sets += o.buffer_sets;
+    }
+}
+
 /// Summary of an uploaded model.
 #[derive(Clone, Copy, Debug)]
 pub struct ModelInfo {
@@ -323,6 +340,7 @@ struct MeshCpu<'a> {
 
 /// Positions of all opaque, unskinned meshes of a model in one buffer: the shadow cascades draw
 /// them with one call per model (depth only, so the result is the same as per mesh).
+#[derive(Clone)]
 struct ShadowMesh {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
@@ -464,6 +482,14 @@ pub struct Renderer {
     next_model: u32,
     /// Shared textures (LRU, byte budget; see gpu_cache.rs).
     textures: crate::gpu_cache::TexCache<GpuTexture>,
+    /// Textures a worker uploaded for the model being uploaded ([`PreparedModel`]), cached
+    /// when a mesh resolves them.
+    pending_textures: Vec<((u64, bool), Arc<GpuTexture>)>,
+    /// Material uniform buffers by content: most materials share a handful of values.
+    material_bufs: HashMap<[u32; 8], wgpu::Buffer>,
+    /// Record big passes (the G-buffer, the forward scene) in two command buffers on two
+    /// threads ([`Self::set_split_passes`]).
+    split_passes: bool,
     /// Byte accounting and out of memory bookkeeping.
     gpu: crate::gpu_cache::Acct,
 
@@ -748,6 +774,9 @@ impl Renderer {
             models: HashMap::new(),
             next_model: 1,
             textures: Default::default(),
+            pending_textures: Vec::new(),
+            material_bufs: HashMap::new(),
+            split_passes: true,
             gpu: Default::default(),
             instance_buf: DynBuffer::new("cw instances", wgpu::BufferUsages::VERTEX),
             line_buf: DynBuffer::new("cw lines", wgpu::BufferUsages::VERTEX),
@@ -823,6 +852,15 @@ impl Renderer {
             if let Some(t) = self.textures.get((key, srgb)) {
                 return Some(t);
             }
+            if let Some(i) = self
+                .pending_textures
+                .iter()
+                .position(|(k, _)| *k == (key, srgb))
+            {
+                let (_, t) = self.pending_textures.swap_remove(i);
+                self.textures.insert((key, srgb), t.clone(), t.bytes);
+                return Some(t);
+            }
             if input.mips.is_empty() {
                 // a reference to a texture that is not cached (any more): the caller has to
                 // convert the model again with the pixel data (see `take_missing_textures`)
@@ -865,57 +903,56 @@ impl Renderer {
 
     // ------------------------------------------------------------------ models
 
-    /// One attempt of [`Renderer::upload_model`] (gpu_mem.rs): allocations that run out of
-    /// memory leave a broken model behind, the caller checks and removes it.
-    fn upload_model_inner(&mut self, input: &ModelInput) -> ModelId {
+    /// A handle for the uploads that can run on any thread (see [`Uploader::prepare`]).
+    pub fn uploader(&self) -> Uploader {
+        Uploader {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            supports_bc: self.supports_bc,
+            supports_polygon_line: self.supports_polygon_line,
+        }
+    }
+
+    /// One attempt of [`Renderer::upload_model`] (gpu_mem.rs) with the model's geometry already
+    /// on the GPU: allocations that run out of memory leave a broken model behind, the caller
+    /// checks and removes it.
+    fn upload_model_inner(&mut self, input: &ModelInput, prepared: &PreparedGeometry) -> ModelId {
         let mut meshes = Vec::with_capacity(input.meshes.len());
         let mut aabb = Aabb::EMPTY;
         let (mut vertices, mut triangles) = (0usize, 0usize);
         let (mut has_blend, mut has_opaque) = (false, false);
-        let mut shadow_pos: Vec<[f32; 3]> = Vec::new();
-        let mut shadow_idx: Vec<u32> = Vec::new();
-        let cpu: Vec<Option<MeshCpu>> = input.meshes.iter().map(prep_mesh).collect();
-        // one vertex and index buffer for the unskinned meshes
-        let unskinned = |m: &MeshInput| skinning::vertex_usage(m).is_empty();
-        let shared_parts: Vec<&MeshCpu> = input
-            .meshes
-            .iter()
-            .zip(&cpu)
-            .filter_map(|(m, c)| c.as_ref().filter(|_| unskinned(m)))
-            .collect();
-        let shared = self.make_geometry(&shared_parts, wgpu::BufferUsages::empty());
-        let mut shared_next = 0;
-        for (mi, (m, c)) in input.meshes.iter().zip(&cpu).enumerate() {
-            self.rm.upload_idx = mi;
-            let Some(c) = c else {
+        for (m, p) in input.meshes.iter().zip(&prepared.meshes) {
+            let Some(p) = p else {
                 continue;
             };
-            let geo = if unskinned(m) {
-                let Some((vb, ib, fmt, offsets)) = &shared else {
-                    continue;
-                };
-                let (bv, fi) = offsets[shared_next];
-                shared_next += 1;
-                (vb.clone(), ib.clone(), *fmt, bv, fi)
-            } else {
-                let Some((vb, ib, fmt, _)) = self.make_geometry(&[c], skinning::vertex_usage(m))
-                else {
-                    continue;
-                };
-                (vb, ib, fmt, 0, 0)
+            let (geo, skin) = match p.slot {
+                Some(slot) => {
+                    let Some((vb, ib, fmt, offsets)) = &prepared.shared else {
+                        continue;
+                    };
+                    let (bv, fi) = offsets[slot];
+                    ((vb.clone(), ib.clone(), *fmt, bv, fi), None)
+                }
+                // skinned: own buffers the skinning pass writes
+                None => {
+                    let Some(c) = prep_mesh(m) else {
+                        continue;
+                    };
+                    let Some((vb, ib, fmt, _)) =
+                        make_geometry(&self.device, &[&c], skinning::vertex_usage(m))
+                    else {
+                        continue;
+                    };
+                    let skin = skinning::prepare(&self.device, m, &c.normals);
+                    ((vb, ib, fmt, 0, 0), skin)
+                }
             };
-            let (mut gm, mesh_aabb, nv, nt) = self.upload_mesh(m, c, geo);
-            let indices = &c.indices;
-            if gm.alpha_mode == AlphaMode::Opaque && gm.skin.is_none() {
-                let base = shadow_pos.len() as u32;
-                shadow_pos.extend(m.positions.iter().map(|p| p.to_array()));
-                shadow_idx.extend(indices.iter().map(|i| i + base));
-                gm.in_shadow_mesh = true;
-            }
+            let mut gm = self.upload_mesh(m, p, geo, skin);
+            gm.in_shadow_mesh = p.in_shadow;
             gm.variant = self.fx_make_variant(m);
-            aabb = aabb.union(&mesh_aabb);
-            vertices += nv;
-            triangles += nt;
+            aabb = aabb.union(&p.aabb);
+            vertices += p.vertex_count as usize;
+            triangles += p.index_count as usize / 3;
             if gm.alpha_mode == AlphaMode::Blend {
                 has_blend = true;
             } else {
@@ -923,7 +960,7 @@ impl Renderer {
             }
             meshes.push(gm);
         }
-        let shadow = self.make_shadow_mesh(&shadow_pos, &shadow_idx);
+        let shadow = prepared.shadow.clone();
         let id = ModelId(self.next_model);
         self.next_model += 1;
         let bytes = self.measure_model(&meshes, shadow.as_ref());
@@ -952,8 +989,19 @@ impl Renderer {
     /// Remove a model. Instances referring to it are skipped. Its textures are freed when no
     /// other model uses them (shared textures stay cached until evicted, see gpu_mem.rs).
     pub fn remove_model(&mut self, id: ModelId) {
-        if let Some(m) = self.models.remove(&id) {
+        if let Some(mut m) = self.models.remove(&id) {
             self.gpu.model_bytes = self.gpu.model_bytes.saturating_sub(m.bytes);
+            // the shared textures are released now (the cache sees them idle right away), the
+            // buffers, bind groups and private textures are destroyed on a background thread
+            let mut private: Vec<Arc<GpuTexture>> = Vec::new();
+            for mesh in &mut m.meshes {
+                let mut tex = std::mem::take(&mut mesh._textures);
+                if let Some(v) = &mut mesh.variant {
+                    tex.append(&mut v._textures);
+                }
+                private.extend(tex.into_iter().filter(|t| Arc::strong_count(t) == 1));
+            }
+            gpu_mem::retire((m, private));
         }
     }
 
@@ -977,168 +1025,35 @@ impl Renderer {
         self.models.get(&id).map(|m| m.info)
     }
 
-    /// The merged shadow geometry of a model (`None` when it has no opaque mesh).
-    fn make_shadow_mesh(&self, pos: &[[f32; 3]], idx: &[u32]) -> Option<ShadowMesh> {
-        if idx.is_empty() {
-            return None;
-        }
-        let vertex_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cw shadow vertices"),
-                contents: bytemuck::cast_slice(pos),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        let (index_buf, index_format) = if pos.len() <= u16::MAX as usize + 1 {
-            let i16s: Vec<u16> = idx.iter().map(|&i| i as u16).collect();
-            (
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("cw shadow indices"),
-                        contents: bytemuck::cast_slice(&i16s),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
-                wgpu::IndexFormat::Uint16,
-            )
-        } else {
-            (
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("cw shadow indices"),
-                        contents: bytemuck::cast_slice(idx),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
-                wgpu::IndexFormat::Uint32,
-            )
-        };
-        Some(ShadowMesh {
-            vertex_buf,
-            index_buf,
-            index_format,
-            index_count: idx.len() as u32,
-        })
-    }
-
-    /// Vertex and index buffers holding the meshes one after the other; also returns the base
-    /// vertex and first index of every mesh. 16 bit indices when every mesh fits.
-    #[allow(clippy::type_complexity)]
-    fn make_geometry(
-        &self,
-        parts: &[&MeshCpu],
-        usage: wgpu::BufferUsages,
-    ) -> Option<(
-        wgpu::Buffer,
-        wgpu::Buffer,
-        wgpu::IndexFormat,
-        Vec<(u32, u32)>,
-    )> {
-        if parts.is_empty() {
-            return None;
-        }
-        let small = parts.iter().all(|p| p.verts.len() <= u16::MAX as usize + 1);
-        let mut verts: Vec<Vertex> = Vec::new();
-        let (mut i16s, mut i32s): (Vec<u16>, Vec<u32>) = (Vec::new(), Vec::new());
-        let mut offsets = Vec::with_capacity(parts.len());
-        for p in parts {
-            let first = if small { i16s.len() } else { i32s.len() };
-            offsets.push((verts.len() as u32, first as u32));
-            verts.extend_from_slice(&p.verts);
-            if small {
-                i16s.extend(p.indices.iter().map(|&i| i as u16));
-            } else {
-                i32s.extend_from_slice(&p.indices);
-            }
-        }
-        // keep the index data a multiple of 4 bytes
-        if small && i16s.len() % 2 == 1 {
-            i16s.push(0);
-        }
-        let vertex_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cw mesh vertices"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX | usage,
-            });
-        let (contents, format): (&[u8], _) = if small {
-            (bytemuck::cast_slice(&i16s), wgpu::IndexFormat::Uint16)
-        } else {
-            (bytemuck::cast_slice(&i32s), wgpu::IndexFormat::Uint32)
-        };
-        let index_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cw mesh indices"),
-                contents,
-                usage: wgpu::BufferUsages::INDEX,
-            });
-        Some((vertex_buf, index_buf, format, offsets))
-    }
-
     /// Upload one mesh whose geometry is in `geo` (vertex buffer, index buffer, index format,
-    /// base vertex, first index).
+    /// base vertex, first index): its material and the GPU mesh.
     fn upload_mesh(
         &mut self,
         m: &MeshInput,
-        c: &MeshCpu,
+        p: &PreparedMesh,
         geo: (wgpu::Buffer, wgpu::Buffer, wgpu::IndexFormat, u32, u32),
-    ) -> (GpuMesh, Aabb, usize, usize) {
+        skin: Option<skinning::MeshSkin>,
+    ) -> GpuMesh {
         let (vertex_buf, index_buf, index_format, base_vertex, first_index) = geo;
-        let indices = &c.indices;
-        let normals = &c.normals;
-        let nv = c.verts.len();
-        let edges = if self.supports_polygon_line {
-            None
-        } else {
-            let mut seen = HashSet::new();
-            let mut lines: Vec<u32> = Vec::new();
-            for t in indices.chunks_exact(3) {
-                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    if seen.insert((a.min(b), a.max(b))) {
-                        lines.extend_from_slice(&[a, b]);
-                    }
-                }
-            }
-            let buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("cw mesh edges"),
-                    contents: bytemuck::cast_slice(&lines),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-            Some((buf, lines.len() as u32))
-        };
         let (material_bg, textures, material_buf) = self.make_material(&m.material);
-        let extra_vb = render_modes::make_extra(
-            &self.device,
-            m,
-            self.rm.upload_extras.get(self.rm.upload_idx),
-        );
-        let aabb = m.aabb();
-        let nt = indices.len() / 3;
-        (
-            GpuMesh {
-                vertex_buf,
-                index_buf,
-                index_format,
-                index_count: indices.len() as u32,
-                base_vertex,
-                first_index,
-                edges,
-                material_bg,
-                material_buf,
-                alpha_mode: m.material.alpha_mode,
-                _textures: textures,
-                extra_vb,
-                vertex_count: nv as u32,
-                variant: None,
-                skin: skinning::prepare(&self.device, m, normals),
-                in_shadow_mesh: false,
-            },
-            aabb,
-            nv,
-            nt,
-        )
+        GpuMesh {
+            vertex_buf,
+            index_buf,
+            index_format,
+            index_count: p.index_count,
+            base_vertex,
+            first_index,
+            edges: p.edges.clone(),
+            material_bg,
+            material_buf,
+            alpha_mode: m.material.alpha_mode,
+            _textures: textures,
+            extra_vb: p.extra_vb.clone(),
+            vertex_count: p.vertex_count,
+            variant: None,
+            skin,
+            in_shadow_mesh: false,
+        }
     }
 
     fn make_material(
@@ -1163,13 +1078,23 @@ impl Renderer {
             tint: mat.tint,
             params: [cutoff, normal_mode, 0.0, 0.0],
         };
-        let ubuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cw material"),
-                contents: bytemuck::bytes_of(&uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let ukey: [u32; 8] = bytemuck::cast(uniform);
+        let ubuf = match self.material_bufs.get(&ukey) {
+            Some(b) => b.clone(),
+            None => {
+                let b = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("cw material"),
+                        contents: bytemuck::bytes_of(&uniform),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                if self.material_bufs.len() < MATERIAL_BUFS_MAX {
+                    self.material_bufs.insert(ukey, b.clone());
+                }
+                b
+            }
+        };
         let d = diffuse.clone().unwrap_or_else(|| self.white.clone());
         let n = normal.clone().unwrap_or_else(|| self.flat_normal.clone());
         let bg = render_modes::material_bind_group(
@@ -1580,48 +1505,258 @@ impl Renderer {
         self.shadows_prepare(camera, aspect, scene, opts);
         laps.lap("shadow casters");
         self.post_prepare(target);
-        let mut fx_stats: crate::fx::FxStats;
 
-        // ---- record
-        let mut enc = self
+        // ---- record. wgpu's validation and encoding (mostly in `CommandEncoder::finish`) is
+        // most of the frame's CPU time, so the shadow cascades and the G-buffer are recorded and
+        // finished in their own command buffers on worker threads while this thread records the
+        // rest. They are submitted in pass order: the GPU does the same work as with one encoder.
+        let mut timer = self.gpu_timer.take();
+        let new_encoder = |label| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        };
+        let mut shadow_enc = new_encoder("cw shadows");
+        let shadow_enc2 = new_encoder("cw shadows 2");
+        let shadow_split = self.shadows_split();
+        // big passes are recorded in two parts on two threads: the G-buffer (deferred.rs), or
+        // in forward the first opaque meshes of the scene pass
+        let pre_parts: Vec<PrePart> = if deferred_on {
+            match (!rm_on && self.split_passes)
+                .then(|| self.gbuffer_split(&batches, &blended))
+                .flatten()
+            {
+                Some(k) => deferred::GbufferPart::split(k, batches.len())
+                    .into_iter()
+                    .map(PrePart::Gbuffer)
+                    .collect(),
+                None => vec![PrePart::Gbuffer(deferred::GbufferPart::whole())],
+            }
+        } else {
+            (!rm_on && self.split_passes)
+                .then(|| self.forward_split(&batches, &blended))
+                .flatten()
+                .map(PrePart::Opaque)
+                .into_iter()
+                .collect()
+        };
+        let opaque_from = pre_parts
+            .iter()
+            .find_map(|p| match p {
+                PrePart::Opaque(k) => Some(*k),
+                PrePart::Gbuffer(_) => None,
+            })
+            .unwrap_or(0);
+        let mut pre_encs: Vec<wgpu::CommandEncoder> = pre_parts
+            .iter()
+            .map(|p| {
+                new_encoder(match p {
+                    PrePart::Gbuffer(_) => "cw gbuffer",
+                    PrePart::Opaque(_) => "cw scene 1",
+                })
+            })
+            .collect();
+        let mut enc = new_encoder("cw frame");
+        if deferred_on {
+            // before the threads: the lighting pass (this thread) binds it
+            self.gbuffer_of(target);
+        }
+        if let Some(t) = &mut timer {
+            // a timestamp at the start of a command buffer follows the work submitted before it
+            t.mark(&mut shadow_enc, "start");
+            t.mark(pre_encs.first_mut().unwrap_or(&mut enc), "shadows");
+            if !pre_encs.is_empty() {
+                t.mark(&mut enc, if deferred_on { "gbuffer" } else { "scene 1" });
+            }
+        }
+        let this = &*self;
+        let (batches_ref, blended_ref) = (&batches, &blended);
+        let ms = |a: std::time::Instant, b: std::time::Instant| {
+            b.duration_since(a).as_secs_f32() * 1000.0
+        };
+        let (shadow_part, gbuffer_part, main_cmd, mut fx_stats, main_ms) =
+            std::thread::scope(|s| {
+                // the cascades in two halves (each cascade is its own pass)
+                let shadow_job = move |mut e: wgpu::CommandEncoder, r: std::ops::Range<usize>| {
+                    move || {
+                        let t0 = std::time::Instant::now();
+                        let mut st = FrameStats::default();
+                        this.shadows_encode(&mut e, r, &mut st);
+                        let t1 = std::time::Instant::now();
+                        let cmd = e.finish();
+                        (cmd, st, ms(t0, t1), ms(t1, std::time::Instant::now()))
+                    }
+                };
+                let shadows = s.spawn(shadow_job(shadow_enc, 0..shadow_split));
+                let shadows2 = s.spawn(shadow_job(shadow_enc2, shadow_split..usize::MAX));
+                let pre: Vec<_> = pre_encs
+                    .into_iter()
+                    .zip(&pre_parts)
+                    .map(|(mut e, part)| {
+                        s.spawn(move || {
+                            let t0 = std::time::Instant::now();
+                            let mut st = FrameStats::default();
+                            let fx = match part {
+                                PrePart::Gbuffer(part) => this.deferred_encode_gbuffer(
+                                    &mut e,
+                                    target,
+                                    batches_ref,
+                                    blended_ref,
+                                    blend_start,
+                                    opts,
+                                    rm_on,
+                                    part,
+                                    &mut st,
+                                ),
+                                PrePart::Opaque(k) => {
+                                    this.forward_encode_opaque(
+                                        &mut e,
+                                        target,
+                                        opts,
+                                        &batches_ref[..*k],
+                                        polygon_line,
+                                        line_list,
+                                        &mut st,
+                                    );
+                                    crate::fx::FxStats::default()
+                                }
+                            };
+                            let t1 = std::time::Instant::now();
+                            let cmd = e.finish();
+                            (cmd, st, fx, ms(t0, t1), ms(t1, std::time::Instant::now()))
+                        })
+                    })
+                    .collect();
+                let t0 = std::time::Instant::now();
+                let fx_stats = this.record_main(
+                    &mut enc,
+                    &mut timer,
+                    target,
+                    opts,
+                    deferred_on,
+                    rm_on,
+                    (batches_ref, opaque_from),
+                    blended_ref,
+                    blend_start,
+                    polygon_line,
+                    line_list,
+                    (have_tris, tri_count),
+                    (have_lines, depth_end, line_total),
+                    &mut stats,
+                );
+                let t1 = std::time::Instant::now();
+                let cmd = enc.finish();
+                let main_ms = (ms(t0, t1), ms(t1, std::time::Instant::now()));
+                fn join<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                }
+                (
+                    (join(shadows), join(shadows2)),
+                    pre.into_iter().map(join).collect::<Vec<_>>(),
+                    cmd,
+                    fx_stats,
+                    main_ms,
+                )
+            });
+        laps.lap("record + finish (parallel)");
+        let mut cmds = Vec::with_capacity(5);
+        for (i, (cmd, st, rec, fin)) in [shadow_part.0, shadow_part.1].into_iter().enumerate() {
+            stats.add(&st);
+            let names = [
+                ("  shadows 1: record", "  shadows 1: finish"),
+                ("  shadows 2: record", "  shadows 2: finish"),
+            ];
+            laps.parallel(names[i].0, rec);
+            laps.parallel(names[i].1, fin);
+            cmds.push(cmd);
+        }
+        for (i, (cmd, st, gfx, rec, fin)) in gbuffer_part.into_iter().enumerate() {
+            stats.add(&st);
+            // the effects drawn into the G-buffer
+            fx_stats.add(&gfx);
+            let names = if deferred_on {
+                [
+                    ("  gbuffer 1: record", "  gbuffer 1: finish"),
+                    ("  gbuffer 2: record", "  gbuffer 2: finish"),
+                ]
+            } else {
+                [("  scene 1: record", "  scene 1: finish"); 2]
+            };
+            laps.parallel(names[i.min(1)].0, rec);
+            laps.parallel(names[i.min(1)].1, fin);
+            cmds.push(cmd);
+        }
+        laps.parallel("  scene + post: record", main_ms.0);
+        laps.parallel("  scene + post: finish", main_ms.1);
+        cmds.push(main_cmd);
+        // the widget goes over the tone mapped image (CodeWalker draws it after the final pass)
+        let mut tail = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cw frame"),
+                label: Some("cw widget"),
             });
-        let mut timer = self.gpu_timer.take();
+        stats.draw_calls += self.widget_encode(&mut tail, target, &view_proj, &scene.widget);
         if let Some(t) = &mut timer {
-            t.mark(&mut enc, "start");
+            t.mark(&mut tail, "widget");
+            t.resolve(&mut tail);
         }
-        self.shadows_encode(&mut enc, &mut stats);
+        cmds.push(tail.finish());
+        laps.lap("record widget");
+        self.queue.submit(cmds);
         if let Some(t) = &mut timer {
-            t.mark(&mut enc, "shadows");
+            t.after_submit(&self.device);
         }
-        laps.lap("record shadows");
-        let mut gbuffer_fx = crate::fx::FxStats::default();
+        self.gpu_timer = timer;
+        laps.lap("submit");
+        self.rm_end(rm);
+        self.stats = stats;
+        self.fx.stats = fx_stats;
+        let (cpu, cpu_total) = laps.finish();
+        self.timings.cpu = cpu;
+        self.timings.cpu_total = cpu_total;
+        if let Some(t) = &self.gpu_timer {
+            self.timings.gpu.clone_from(&t.last);
+            self.timings.gpu_total = t.last_total;
+        }
+    }
+
+    /// Record the passes after the G-buffer into `enc`: the deferred lighting, the scene pass
+    /// (forward: the whole scene; deferred: the light sprites and overlays over the lit G-buffer)
+    /// and the post processing. Returns the effect statistics of the scene pass.
+    #[allow(clippy::too_many_arguments)]
+    fn record_main(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        timer: &mut Option<gpu_timer::GpuTimer>,
+        target: &RenderTarget,
+        opts: &ViewOptions,
+        deferred_on: bool,
+        rm_on: bool,
+        (batches, opaque_from): (&[(ModelId, u32, u32)], usize),
+        blended: &[(f32, ModelId, InstanceRaw)],
+        blend_start: u32,
+        polygon_line: bool,
+        line_list: bool,
+        (have_tris, tri_count): (bool, u32),
+        (have_lines, depth_end, line_total): (bool, u32, u32),
+        stats: &mut FrameStats,
+    ) -> crate::fx::FxStats {
+        let key = |blend| MeshKey {
+            blend,
+            cull: opts.backface_cull,
+            polygon_line,
+            line_list,
+            gbuffer: false,
+        };
         if deferred_on {
-            gbuffer_fx = self.deferred_encode_gbuffer(
-                &mut enc,
-                target,
-                &batches,
-                &blended,
-                blend_start,
-                opts,
-                rm_on,
-                &mut stats,
-            );
-            if let Some(t) = &mut timer {
-                t.mark(&mut enc, "gbuffer");
-            }
-            laps.lap("record gbuffer");
-            self.deferred_encode_lighting(&mut enc, target, opts, &mut stats);
-            if let Some(t) = &mut timer {
-                t.mark(&mut enc, "deferred lighting");
+            self.deferred_encode_lighting(enc, target, opts, stats);
+            if let Some(t) = timer {
+                t.mark(enc, "deferred lighting");
             }
         }
+        let fx_stats;
         {
-            // forward: the whole scene; deferred: the light sprites and overlays over the lit
-            // G-buffer colour and depth
-            let (colour_load, depth_load) = if deferred_on {
+            // (in forward the first opaque meshes may have been drawn by `forward_encode_opaque`)
+            let (colour_load, depth_load) = if deferred_on || opaque_from > 0 {
                 (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
             } else {
                 (
@@ -1655,51 +1790,28 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bg, &[]);
 
             stats.bind_group_sets += 1;
-            if !deferred_on {
-                self.draw_sky(&mut pass, opts, &mut stats);
+            if !deferred_on && opaque_from == 0 {
+                self.draw_sky(&mut pass, opts, stats);
             }
 
             let instance_buf = self.instance_buf.get();
             if rm_on && !deferred_on {
                 self.rm_draw(
                     &mut pass,
-                    &batches,
-                    &blended,
+                    batches,
+                    blended,
                     blend_start,
                     opts,
                     polygon_line,
                     false,
                     false,
-                    &mut stats,
+                    stats,
                 );
             }
             // opaque + cutout
-            if let (Some(ibuf), false) = (instance_buf, batches.is_empty() || rm_on || deferred_on)
-            {
-                pass.set_pipeline(&self.mesh_pipelines[&key(false)]);
-                pass.set_vertex_buffer(1, ibuf.slice(..));
-                stats.pipeline_sets += 1;
-                stats.buffer_sets += 1;
-                let mut bound = BoundGeometry::default();
-                for &(mid, first, count) in &batches {
-                    let Some(model) = self.models.get(&mid) else {
-                        continue;
-                    };
-                    for mesh in model
-                        .meshes
-                        .iter()
-                        .filter(|m| m.alpha_mode != AlphaMode::Blend && !self.fx_owns(m, line_list))
-                    {
-                        draw_mesh(
-                            &mut pass,
-                            &mut bound,
-                            mesh,
-                            first..first + count,
-                            line_list,
-                            &mut stats,
-                        );
-                    }
-                }
+            let rest = &batches[opaque_from.min(batches.len())..];
+            if let (Some(ibuf), false) = (instance_buf, rest.is_empty() || rm_on || deferred_on) {
+                self.draw_opaque(&mut pass, ibuf, rest, key(false), line_list, stats);
             }
             if opts.show_grid {
                 pass.set_pipeline(&self.grid_pipeline);
@@ -1709,14 +1821,14 @@ impl Renderer {
             if rm_on && !deferred_on {
                 self.rm_draw(
                     &mut pass,
-                    &batches,
-                    &blended,
+                    batches,
+                    blended,
                     blend_start,
                     opts,
                     polygon_line,
                     true,
                     false,
-                    &mut stats,
+                    stats,
                 );
             }
             // blended meshes, back to front
@@ -1737,7 +1849,7 @@ impl Renderer {
                         .iter()
                         .filter(|m| m.alpha_mode == AlphaMode::Blend && !self.fx_owns(m, line_list))
                     {
-                        draw_mesh(&mut pass, &mut bound, mesh, i..i + 1, line_list, &mut stats);
+                        draw_mesh(&mut pass, &mut bound, mesh, i..i + 1, line_list, stats);
                     }
                 }
             }
@@ -1746,8 +1858,8 @@ impl Renderer {
             // the light sprites, the rest is in the G-buffer
             fx_stats = self.fx_draw(
                 &mut pass,
-                &batches,
-                &blended,
+                batches,
+                blended,
                 blend_start,
                 opts.backface_cull,
                 polygon_line,
@@ -1762,8 +1874,6 @@ impl Renderer {
             stats.pipeline_sets += fx_stats.pipeline_sets;
             stats.bind_group_sets += fx_stats.bind_group_sets;
             stats.buffer_sets += fx_stats.buffer_sets;
-            // the effects drawn into the G-buffer (already in `stats`)
-            fx_stats.add(&gbuffer_fx);
 
             if have_tris && let Some(buf) = self.tri_buf.get() {
                 pass.set_pipeline(&self.debug_pipelines[&DebugKind::Triangles]);
@@ -1786,38 +1896,124 @@ impl Renderer {
                 }
             }
         }
-        if let Some(t) = &mut timer {
-            t.mark(&mut enc, "scene");
+        if let Some(t) = timer {
+            t.mark(enc, "scene");
         }
-        laps.lap("record scene");
-        self.post_encode(&mut enc, target);
-        if let Some(t) = &mut timer {
-            t.mark(&mut enc, "post");
+        self.post_encode(enc, target);
+        if let Some(t) = timer {
+            t.mark(enc, "post");
         }
-        // the widget goes over the tone mapped image (CodeWalker draws it after the final pass)
-        stats.draw_calls += self.widget_encode(&mut enc, target, &view_proj, &scene.widget);
-        if let Some(t) = &mut timer {
-            t.mark(&mut enc, "widget");
-            t.resolve(&mut enc);
+        fx_stats
+    }
+
+    /// Whether big passes (the G-buffer, the forward scene) are recorded in two command buffers
+    /// on two threads (the default; the image is the same either way).
+    pub fn set_split_passes(&mut self, on: bool) {
+        self.split_passes = on;
+    }
+
+    /// The plain opaque / cutout meshes of `batches` (group 0 is bound).
+    fn draw_opaque(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        ibuf: &wgpu::Buffer,
+        batches: &[(ModelId, u32, u32)],
+        key: MeshKey,
+        line_list: bool,
+        stats: &mut FrameStats,
+    ) {
+        pass.set_pipeline(&self.mesh_pipelines[&key]);
+        pass.set_vertex_buffer(1, ibuf.slice(..));
+        stats.pipeline_sets += 1;
+        stats.buffer_sets += 1;
+        let mut bound = BoundGeometry::default();
+        for &(mid, first, count) in batches {
+            let Some(model) = self.models.get(&mid) else {
+                continue;
+            };
+            for mesh in model
+                .meshes
+                .iter()
+                .filter(|m| m.alpha_mode != AlphaMode::Blend && !self.fx_owns(m, line_list))
+            {
+                draw_mesh(
+                    pass,
+                    &mut bound,
+                    mesh,
+                    first..first + count,
+                    line_list,
+                    stats,
+                );
+            }
         }
-        laps.lap("record post");
-        let cmd = enc.finish();
-        laps.lap("finish");
-        self.queue.submit(Some(cmd));
-        if let Some(t) = &mut timer {
-            t.after_submit(&self.device);
+    }
+
+    /// Where the forward scene pass is split between two command buffers recorded in parallel:
+    /// the number of instance batches whose plain opaque meshes go first, with the sky
+    /// ([`Self::forward_encode_opaque`]), about half of the pass's recording work. `None` when
+    /// the pass is small enough for one.
+    fn forward_split(
+        &self,
+        batches: &[(ModelId, u32, u32)],
+        blended: &[(f32, ModelId, InstanceRaw)],
+    ) -> Option<usize> {
+        let (plain, variants, rest) = self.draw_costs(batches, blended);
+        let total = plain.iter().sum::<usize>() + variants.iter().sum::<usize>() + rest;
+        if total < deferred::PASS_SPLIT_MIN {
+            return None;
         }
-        self.gpu_timer = timer;
-        laps.lap("submit");
-        self.rm_end(rm);
-        self.stats = stats;
-        self.fx.stats = fx_stats;
-        let (cpu, cpu_total) = laps.finish();
-        self.timings.cpu = cpu;
-        self.timings.cpu_total = cpu_total;
-        if let Some(t) = &self.gpu_timer {
-            self.timings.gpu.clone_from(&t.last);
-            self.timings.gpu_total = t.last_total;
+        Some(deferred::split_at_half(&plain, total)).filter(|&k| k > 0)
+    }
+
+    /// The first part of the forward scene pass, recorded in its own command buffer: clear,
+    /// the sky and the plain opaque meshes of `batches`, stored for the rest of the pass
+    /// ([`Self::record_main`]). The draws and their order are those of a whole pass.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_encode_opaque(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        target: &RenderTarget,
+        opts: &ViewOptions,
+        batches: &[(ModelId, u32, u32)],
+        polygon_line: bool,
+        line_list: bool,
+        stats: &mut FrameStats,
+    ) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("cw scene 1"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.msaa_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_colour(opts)),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &target.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        stats.bind_group_sets += 1;
+        self.draw_sky(&mut pass, opts, stats);
+        if let Some(ibuf) = self.instance_buf.get() {
+            let key = MeshKey {
+                blend: false,
+                cull: opts.backface_cull,
+                polygon_line,
+                line_list,
+                gbuffer: false,
+            };
+            self.draw_opaque(&mut pass, ibuf, batches, key, line_list, stats);
         }
     }
 
@@ -1887,6 +2083,9 @@ pub(crate) fn alpha_test(mode: AlphaMode) -> f32 {
 /// The alpha test threshold of [`alpha_test`].
 pub(crate) const ALPHA_TEST: f32 = 0.33;
 
+/// Most distinct material uniforms kept for sharing (tints are a handful of values).
+const MATERIAL_BUFS_MAX: usize = 4096;
+
 /// The background colour of the scene target.
 fn clear_colour(opts: &ViewOptions) -> wgpu::Color {
     let c = opts.clear_color;
@@ -1896,6 +2095,307 @@ fn clear_colour(opts: &ViewOptions) -> wgpu::Color {
         b: c[2] as f64,
         a: 1.0,
     }
+}
+
+/// The uploads of a model that can run on any thread: a cheap handle (device, queue and the
+/// adapter's features) from [`Renderer::uploader`]. Conversion workers call
+/// [`Uploader::prepare`] so the UI thread only builds the materials
+/// ([`Renderer::upload_prepared`]).
+#[derive(Clone)]
+pub struct Uploader {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    supports_bc: bool,
+    supports_polygon_line: bool,
+}
+
+/// A model's geometry buffers and the textures it brings with their pixels, created by
+/// [`Uploader::prepare`]; give it to [`Renderer::upload_prepared`] with the same input.
+pub struct PreparedModel {
+    geo: PreparedGeometry,
+    /// Uploaded textures by `(key, srgb)`, cached when a mesh resolves them.
+    textures: Vec<((u64, bool), Arc<GpuTexture>)>,
+    /// An allocation failed: the UI thread uploads the model itself.
+    failed: bool,
+}
+
+impl std::fmt::Debug for PreparedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedModel")
+            .field("meshes", &self.geo.meshes.len())
+            .field("textures", &self.textures.len())
+            .field("failed", &self.failed)
+            .finish()
+    }
+}
+
+/// The buffers the unskinned meshes of a model share: vertex buffer, index buffer, index format
+/// and each mesh's base vertex / first index.
+type SharedGeometry = (
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::IndexFormat,
+    Vec<(u32, u32)>,
+);
+
+/// The GPU geometry of a model: one vertex / index buffer for the unskinned meshes, the merged
+/// shadow mesh and each mesh's own buffers.
+#[derive(Clone)]
+struct PreparedGeometry {
+    /// Vertex buffer, index buffer, format and each unskinned mesh's base vertex / first index.
+    shared: Option<SharedGeometry>,
+    /// Per input mesh; `None` for meshes without triangles (not drawn).
+    meshes: Vec<Option<PreparedMesh>>,
+    shadow: Option<ShadowMesh>,
+}
+
+/// The GPU geometry of one mesh.
+#[derive(Clone)]
+struct PreparedMesh {
+    /// Index into the shared offsets; `None` for a skinned mesh (its buffers are made with the
+    /// skin by the UI thread).
+    slot: Option<usize>,
+    index_count: u32,
+    vertex_count: u32,
+    /// Line list of the unique edges, only built when POLYGON_MODE_LINE is missing.
+    edges: Option<(wgpu::Buffer, u32)>,
+    /// Render mode streams (tangents, colour 2, texture coordinates 2 / 3).
+    extra_vb: Option<wgpu::Buffer>,
+    aabb: Aabb,
+    /// Drawn by the merged shadow mesh.
+    in_shadow: bool,
+}
+
+impl Uploader {
+    /// Create the geometry buffers of `input` and upload the textures it carries with pixels
+    /// (the slots a mesh resolves, with their colour spaces); `extras` are the render mode
+    /// streams (see [`Renderer::upload_model_with_extras`]). Runs on any thread; the result
+    /// is the same as uploading on the UI thread.
+    pub fn prepare(&self, input: &ModelInput, extras: &[MeshExtras]) -> PreparedModel {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let geo = self.geometry(input, extras);
+        let mut textures: Vec<((u64, bool), Arc<GpuTexture>)> = Vec::new();
+        let mut failed = false;
+        for m in &input.meshes {
+            for (t, srgb) in texture_slots(m) {
+                let Some(key) = t.key else {
+                    continue;
+                };
+                if t.mips.is_empty() || textures.iter().any(|(k, _)| *k == (key, srgb)) {
+                    continue;
+                }
+                match texture::upload(
+                    &self.device,
+                    &self.queue,
+                    self.supports_bc,
+                    t,
+                    srgb,
+                    "cw texture",
+                ) {
+                    Ok(tex) => textures.push(((key, srgb), Arc::new(tex))),
+                    // the UI thread tries again (and logs the error)
+                    Err(_) => failed = true,
+                }
+            }
+        }
+        if crate::gpu_cache::pop_scope(scope).is_some() {
+            failed = true;
+        }
+        PreparedModel {
+            geo,
+            textures,
+            failed,
+        }
+    }
+
+    /// The geometry buffers of a model (see [`PreparedGeometry`]).
+    fn geometry(&self, input: &ModelInput, extras: &[MeshExtras]) -> PreparedGeometry {
+        let cpu: Vec<Option<MeshCpu>> = input.meshes.iter().map(prep_mesh).collect();
+        // one vertex and index buffer for the unskinned meshes
+        let unskinned = |m: &MeshInput| skinning::vertex_usage(m).is_empty();
+        let shared_parts: Vec<&MeshCpu> = input
+            .meshes
+            .iter()
+            .zip(&cpu)
+            .filter_map(|(m, c)| c.as_ref().filter(|_| unskinned(m)))
+            .collect();
+        let shared = make_geometry(&self.device, &shared_parts, wgpu::BufferUsages::empty());
+        let mut shared_next = 0;
+        let mut shadow_pos: Vec<[f32; 3]> = Vec::new();
+        let mut shadow_idx: Vec<u32> = Vec::new();
+        let mut meshes = Vec::with_capacity(input.meshes.len());
+        for (mi, (m, c)) in input.meshes.iter().zip(&cpu).enumerate() {
+            let Some(c) = c else {
+                meshes.push(None);
+                continue;
+            };
+            let slot = if unskinned(m) {
+                if shared.is_none() {
+                    meshes.push(None);
+                    continue;
+                }
+                shared_next += 1;
+                Some(shared_next - 1)
+            } else {
+                None
+            };
+            let in_shadow = m.material.alpha_mode == AlphaMode::Opaque && slot.is_some();
+            if in_shadow {
+                let base = shadow_pos.len() as u32;
+                shadow_pos.extend(m.positions.iter().map(|p| p.to_array()));
+                shadow_idx.extend(c.indices.iter().map(|i| i + base));
+            }
+            let edges = (!self.supports_polygon_line).then(|| make_edges(&self.device, &c.indices));
+            meshes.push(Some(PreparedMesh {
+                slot,
+                index_count: c.indices.len() as u32,
+                vertex_count: c.verts.len() as u32,
+                edges,
+                extra_vb: render_modes::make_extra(&self.device, m, extras.get(mi)),
+                aabb: m.aabb(),
+                in_shadow,
+            }));
+        }
+        PreparedGeometry {
+            shared,
+            meshes,
+            shadow: make_shadow_mesh(&self.device, &shadow_pos, &shadow_idx),
+        }
+    }
+}
+
+/// The textures a mesh's material resolves when it is uploaded, with their colour spaces (the
+/// order and choice of [`Renderer::upload_mesh`] and `fx_make_variant`).
+fn texture_slots(m: &MeshInput) -> Vec<(&TextureInput, bool)> {
+    let mat = &m.material;
+    let mut v: Vec<(&TextureInput, bool)> = Vec::new();
+    v.extend(mat.diffuse.as_ref().map(|t| (t, true)));
+    v.extend(mat.normal.as_ref().map(|t| (t, false)));
+    if let Some(ext) = mat.ext.as_deref()
+        && ext.needs_variant()
+    {
+        v.extend(ext.specular.as_ref().map(|t| (t, false)));
+        v.extend(ext.tint_palette.as_ref().map(|t| (t, true)));
+        v.extend(ext.layers.iter().flatten().map(|t| (t, true)));
+        v.extend(ext.layer_normals.iter().flatten().map(|t| (t, false)));
+        v.extend(ext.lookup.as_ref().map(|t| (t, false)));
+        v.extend(ext.livery.as_ref().map(|t| (t, true)));
+        v.extend(ext.diffuse2.as_ref().map(|t| (t, true)));
+        if let Some(w) = &ext.water {
+            v.extend(w.foam.as_ref().map(|t| (t, true)));
+            v.extend(w.flow.as_ref().map(|t| (t, false)));
+        }
+    }
+    v
+}
+
+/// Index buffer of the unique edges of a triangle list (wireframe without POLYGON_MODE_LINE).
+fn make_edges(device: &wgpu::Device, indices: &[u32]) -> (wgpu::Buffer, u32) {
+    let mut seen = HashSet::new();
+    let mut lines: Vec<u32> = Vec::new();
+    for t in indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if seen.insert((a.min(b), a.max(b))) {
+                lines.extend_from_slice(&[a, b]);
+            }
+        }
+    }
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cw mesh edges"),
+        contents: bytemuck::cast_slice(&lines),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (buf, lines.len() as u32)
+}
+
+/// The merged shadow geometry of a model (`None` when it has no opaque mesh).
+fn make_shadow_mesh(device: &wgpu::Device, pos: &[[f32; 3]], idx: &[u32]) -> Option<ShadowMesh> {
+    if idx.is_empty() {
+        return None;
+    }
+    let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cw shadow vertices"),
+        contents: bytemuck::cast_slice(pos),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let (index_buf, index_format) = if pos.len() <= u16::MAX as usize + 1 {
+        let i16s: Vec<u16> = idx.iter().map(|&i| i as u16).collect();
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cw shadow indices"),
+                contents: bytemuck::cast_slice(&i16s),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            wgpu::IndexFormat::Uint16,
+        )
+    } else {
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cw shadow indices"),
+                contents: bytemuck::cast_slice(idx),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            wgpu::IndexFormat::Uint32,
+        )
+    };
+    Some(ShadowMesh {
+        vertex_buf,
+        index_buf,
+        index_format,
+        index_count: idx.len() as u32,
+    })
+}
+
+/// Vertex and index buffers holding the meshes one after the other; also returns the base
+/// vertex and first index of every mesh. 16 bit indices when every mesh fits.
+#[allow(clippy::type_complexity)]
+fn make_geometry(
+    device: &wgpu::Device,
+    parts: &[&MeshCpu],
+    usage: wgpu::BufferUsages,
+) -> Option<(
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::IndexFormat,
+    Vec<(u32, u32)>,
+)> {
+    if parts.is_empty() {
+        return None;
+    }
+    let small = parts.iter().all(|p| p.verts.len() <= u16::MAX as usize + 1);
+    let mut verts: Vec<Vertex> = Vec::new();
+    let (mut i16s, mut i32s): (Vec<u16>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut offsets = Vec::with_capacity(parts.len());
+    for p in parts {
+        let first = if small { i16s.len() } else { i32s.len() };
+        offsets.push((verts.len() as u32, first as u32));
+        verts.extend_from_slice(&p.verts);
+        if small {
+            i16s.extend(p.indices.iter().map(|&i| i as u16));
+        } else {
+            i32s.extend_from_slice(&p.indices);
+        }
+    }
+    // keep the index data a multiple of 4 bytes
+    if small && i16s.len() % 2 == 1 {
+        i16s.push(0);
+    }
+    let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cw mesh vertices"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX | usage,
+    });
+    let (contents, format): (&[u8], _) = if small {
+        (bytemuck::cast_slice(&i16s), wgpu::IndexFormat::Uint16)
+    } else {
+        (bytemuck::cast_slice(&i32s), wgpu::IndexFormat::Uint32)
+    };
+    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cw mesh indices"),
+        contents,
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some((vertex_buf, index_buf, format, offsets))
 }
 
 /// Valid triangles, normals (generated when missing) and vertices of a mesh; `None` without
@@ -1938,6 +2438,14 @@ fn prep_mesh(m: &MeshInput) -> Option<MeshCpu<'_>> {
         verts,
         normals,
     })
+}
+
+/// A part of a frame recorded in its own command buffer before the main one (`render`).
+enum PrePart {
+    /// (a part of) the G-buffer pass
+    Gbuffer(deferred::GbufferPart),
+    /// forward: the sky and the plain opaque meshes of the first batches of the scene pass
+    Opaque(usize),
 }
 
 fn draw_mesh(

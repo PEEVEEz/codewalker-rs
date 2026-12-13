@@ -12,8 +12,9 @@
 //! the copies through [`CloneOp`]; the project records those as steps of its own, so its history
 //! stays valid.
 //!
-//! Not cloned (the world view cannot move them through the project either): collision, navmesh,
-//! train nodes, grass batches, time cycle modifiers and the entities inside an interior.
+//! Not cloned: see the notes in `docs/PARITY.md` (collision, navmesh, grass batches, time cycle
+//! modifiers, interior entities and ytyp items are not cloned by CodeWalker, or not selectable
+//! as such here).
 
 use cw_formats::ynd::NodeLink;
 
@@ -21,7 +22,7 @@ use super::items::{self, ItemKind, ItemRef, ItemValue, get_item, insert_item};
 use super::model::{FileData, FileId, Project};
 use super::undo::{self, Change, UndoStep};
 use super::{ProjectWindow, Sel, kind_label, project_to_world, world_to_project, wsel};
-use crate::world::selection::CloneOp;
+use crate::world::selection::{CLONE_STEP_BIT, CloneOp};
 
 type W = wsel::ItemRef;
 
@@ -117,7 +118,9 @@ fn clone_path_node(d: &mut FileData, source: usize) -> Option<usize> {
     y.nodes.push(n);
     y.nodes[source].links.push(back);
     items::renumber_ynd_nodes(y);
-    items::sync_ynd_links(y);
+    // `AddLink` sets the length of the new links (`YndLink.UpdateLength`: the distance between
+    // the two nodes, 0 for a copy at the position of the original)
+    items::update_ynd_link_lengths(y, new_index);
     Some(new_index)
 }
 
@@ -215,6 +218,12 @@ impl ProjectWindow {
             CloneOp::Undo(id) => (id, false),
             CloneOp::Redo(id) => (id, true),
         };
+        // the project's history has the step of the clone on top: pop (or replay) it
+        if self.replay_world_step(id | CLONE_STEP_BIT, redo) {
+            self.last_proj_sel = self.sel;
+            self.dirty = true;
+            return;
+        }
         let Some(rec) = self.clones.get(&id) else {
             return;
         };
@@ -278,14 +287,17 @@ impl ProjectWindow {
         } else {
             format!("Clone {label_kind}")
         };
+        let id = self.next_clone;
+        self.next_clone += 1;
+        // the world view's "Clone" step has the same tag: undo and redo in either history pop
+        // the step of the other
         self.undo.push(UndoStep {
             label: label.clone(),
             changes: changes.clone(),
             merge_key: None,
             time: 0.0,
+            world: Some(id | CLONE_STEP_BIT),
         });
-        let id = self.next_clone;
-        self.next_clone += 1;
         self.clones.insert(
             id,
             CloneRecord {
@@ -316,6 +328,7 @@ fn describe(w: &W) -> String {
         W::BoxOccluder { .. } => "BoxOccluder",
         W::LodLight { .. } => "LodLight",
         W::PathNode { .. } => "PathNode",
+        W::TrainNode { .. } => "TrainNode",
         W::ScenarioPoint { .. } | W::ScenarioEntityPoint { .. } => "ScenarioPoint",
         W::ScenarioNode { .. } => "ScenarioNode",
         W::Audio { .. } => "AudioItem",
@@ -371,6 +384,21 @@ fn clone_one(p: &mut Project, w: &W) -> Option<(Vec<Change>, W, Option<ItemRef>)
                 p,
                 ItemRef {
                     index: usize::MAX,
+                    ..r
+                },
+                v,
+                w,
+            )
+        }
+        // `TrainTrack.AddNode(afternode)`: the copy goes right after the original, same type and
+        // position
+        W::TrainNode { .. } => {
+            let r = world_to_project(p, w)?;
+            let v = get_item(p, r)?;
+            insert_copy(
+                p,
+                ItemRef {
+                    index: r.index + 1,
                     ..r
                 },
                 v,
@@ -593,19 +621,384 @@ mod tests {
         assert_eq!(copy.position(), Some(Vec3::new(1.0, 2.0, 3.0)));
         // the project's history has the clone as one step
         assert_eq!(w.undo.undo_label(), Some("Clone Entity"));
+        assert_eq!(w.undo.undo_tag(), Some(done.id | CLONE_STEP_BIT));
+        let steps = w.undo.steps().len();
 
-        // the world view's undo of the clone removes it, redo brings it back
+        // the world view's undo of the clone pops that step (no new steps), redo replays it
         w.apply_clone_op(CloneOp::Undo(done.id));
         assert_eq!(entity_count(&w, id), 1);
+        assert_eq!(w.undo.steps().len(), steps - 1);
+        assert_eq!(w.undo.redo_label(), Some("Clone Entity"));
         w.apply_clone_op(CloneOp::Redo(done.id));
         assert_eq!(entity_count(&w, id), 2);
-        // the project's own undo works on top of that
+        assert_eq!(w.undo.steps().len(), steps);
+        assert!(w.undo.redo_label().is_none());
+
+        // the project's own undo works on the same step, and tells the world view's history
         w.undo_redo(false);
         assert_eq!(entity_count(&w, id), 1);
+        assert_eq!(w.world_follow, vec![(done.id | CLONE_STEP_BIT, false)]);
         w.undo_redo(false);
+        assert_eq!(entity_count(&w, id), 1);
+        w.undo_redo(true);
         assert_eq!(entity_count(&w, id), 2);
-        w.undo_redo(false);
+    }
+
+    /// The project's history changed in between: the world view's undo of the clone still works
+    /// (as a new step) and nothing is lost.
+    #[test]
+    fn world_undo_of_a_clone_falls_back_to_a_new_step() {
+        let (mut w, id, hash) = window_with_ymap();
+        let i = add_entity(&mut w, id, Vec3::ONE);
+        let src = W::Entity {
+            ymap: hash,
+            index: i,
+            interior: None,
+        };
+        let done = w.clone_world_items(&[src]).expect("clone");
+        // another project edit lands on top of the clone
+        let p = w.project.as_mut().unwrap();
+        let r = ItemRef {
+            file: id,
+            kind: ItemKind::Entity,
+            index: 0,
+        };
+        let mut v = get_item(p, r).unwrap();
+        v.set_position(Vec3::splat(5.0));
+        assert!(undo::do_set(p, &mut w.undo, "Edit", r, v, 0.0, false));
+        let steps = w.undo.steps().len();
+        w.apply_clone_op(CloneOp::Undo(done.id));
         assert_eq!(entity_count(&w, id), 1);
+        assert_eq!(w.undo.steps().len(), steps + 1);
+        w.apply_clone_op(CloneOp::Redo(done.id));
+        assert_eq!(entity_count(&w, id), 2);
+    }
+
+    fn move_edit(
+        item: W,
+        from: Vec3,
+        to: Vec3,
+        step: u64,
+        history: wsel::EditHistory,
+    ) -> wsel::TransformEdit {
+        let t = |p| wsel::Transform {
+            position: p,
+            rotation: glam::Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        wsel::TransformEdit {
+            item,
+            ymap: None,
+            before: t(from),
+            after: t(to),
+            finished: true,
+            step: Some(step),
+            history,
+        }
+    }
+
+    fn entity_pos(w: &ProjectWindow, id: FileId, index: usize) -> Vec3 {
+        get_item(
+            w.project.as_ref().unwrap(),
+            ItemRef {
+                file: id,
+                kind: ItemKind::Entity,
+                index,
+            },
+        )
+        .unwrap()
+        .position()
+        .unwrap()
+    }
+
+    /// A widget move, then the world view's undo and redo of it: the project pops and replays the
+    /// step it recorded instead of adding steps.
+    #[test]
+    fn world_undo_and_redo_of_a_move_pop_the_project_step() {
+        use wsel::EditHistory as H;
+        let (mut w, id, hash) = window_with_ymap();
+        let i = add_entity(&mut w, id, Vec3::ONE);
+        let e = W::Entity {
+            ymap: hash,
+            index: i,
+            interior: None,
+        };
+        let (a, b) = (Vec3::ONE, Vec3::new(5.0, 6.0, 7.0));
+        let ed = move_edit(e.clone(), a, b, 3, H::New);
+        w.undo.tag = ed.step;
+        w.apply_world_edit(&ed);
+        w.undo.tag = None;
+        assert_eq!(entity_pos(&w, id, i), b);
+        assert_eq!(w.undo.undo_tag(), Some(3));
+        let steps = w.undo.steps().len();
+
+        // the world view undoes its step
+        let rest = w.pop_world_history(vec![move_edit(e.clone(), b, a, 3, H::Undo)]);
+        assert!(rest.is_empty());
+        assert_eq!(entity_pos(&w, id, i), a);
+        assert_eq!(w.undo.steps().len(), steps - 1);
+        assert_eq!(w.undo.redo_tag(), Some(3));
+        // and redoes it
+        let rest = w.pop_world_history(vec![move_edit(e.clone(), a, b, 3, H::Redo)]);
+        assert!(rest.is_empty());
+        assert_eq!(entity_pos(&w, id, i), b);
+        assert_eq!(w.undo.steps().len(), steps);
+
+        // another step on top: the world view's undo is applied as a new step
+        let r = ItemRef {
+            file: id,
+            kind: ItemKind::Entity,
+            index: i,
+        };
+        let p = w.project.as_mut().unwrap();
+        let mut v = get_item(p, r).unwrap();
+        v.set_position(Vec3::splat(9.0));
+        assert!(undo::do_set(p, &mut w.undo, "Edit", r, v, 0.0, false));
+        let undo_edit = move_edit(e, b, a, 3, H::Undo);
+        let rest = w.pop_world_history(vec![undo_edit.clone()]);
+        assert_eq!(rest.len(), 1);
+        w.apply_world_edit(&rest[0]);
+        assert_eq!(entity_pos(&w, id, i), a);
+        assert_eq!(w.undo.undo_tag(), None);
+    }
+
+    /// A path node file with two nodes, 10 m apart and linked both ways.
+    fn window_with_paths() -> (ProjectWindow, FileId, i32) {
+        let mut w = ProjectWindow::default();
+        let mut p = Project::new();
+        let mut y = cw_formats::YndFile::default();
+        y.set_area_id(33);
+        let mut a = items::new_ynd_node(&y, Vec3::new(1.0, 1.0, 0.0));
+        a.raw.node_id = 0;
+        let mut b = items::new_ynd_node(&y, Vec3::new(11.0, 1.0, 0.0));
+        b.raw.node_id = 1;
+        let link = |to: u16| NodeLink {
+            area_id: 33,
+            node_id: to,
+            flags2: 0b0010_0100,
+            link_length: 10,
+            ..Default::default()
+        };
+        a.links = vec![link(1)];
+        b.links = vec![link(0)];
+        y.nodes = vec![a, b];
+        items::sync_ynd_links(&mut y);
+        let id = p
+            .add_entry(
+                ProjectFileKind::Ynd,
+                "nodes33.ynd".into(),
+                PathBuf::new(),
+                FileData::Ynd(Box::new(y)),
+            )
+            .unwrap();
+        w.project = Some(p);
+        (w, id, 33)
+    }
+
+    fn node_links(w: &ProjectWindow, id: FileId, i: usize) -> Vec<NodeLink> {
+        w.project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .ynd()
+            .unwrap()
+            .nodes[i]
+            .links
+            .clone()
+    }
+
+    /// `NewPathNode(copy)`: the copy is linked with the original, both links have the length of
+    /// the distance between the two nodes (0 at the same position), and moving the copy updates
+    /// the length of its links and of the links back to it, through undo and redo as well.
+    #[test]
+    fn a_cloned_path_node_is_linked_with_length_zero_and_follows_its_moves() {
+        let (mut w, id, cell) = window_with_paths();
+        let src = W::PathNode { cell, node: 0 };
+        let done = w.clone_world_items(&[src]).expect("clone a path node");
+        assert_eq!(done.refs, vec![W::PathNode { cell, node: 2 }]);
+        let copy = node_links(&w, id, 2);
+        assert_eq!(copy.len(), 1);
+        assert_eq!((copy[0].area_id, copy[0].node_id), (33, 0));
+        assert_eq!(copy[0].link_length, 0);
+        // the original has the link back, with the flags of its first link and length 0
+        let orig = node_links(&w, id, 0);
+        assert_eq!(orig.len(), 2);
+        assert_eq!((orig[1].area_id, orig[1].node_id), (33, 2));
+        assert_eq!(orig[1].link_length, 0);
+        assert_eq!(copy[0].flags2, orig[0].flags2);
+
+        // drag the copy 6 m along X: both links get the new length
+        let r = ItemRef {
+            file: id,
+            kind: ItemKind::YndNode,
+            index: 2,
+        };
+        let p = w.project.as_mut().unwrap();
+        let mut v = get_item(p, r).unwrap();
+        v.set_position(Vec3::new(7.0, 1.0, 0.0));
+        assert!(undo::do_set(
+            p,
+            &mut w.undo,
+            "Move PathNode",
+            r,
+            v,
+            0.0,
+            false
+        ));
+        assert_eq!(node_links(&w, id, 2)[0].link_length, 6);
+        assert_eq!(node_links(&w, id, 0)[1].link_length, 6);
+        // the old link between the first two nodes is untouched
+        assert_eq!(node_links(&w, id, 0)[0].link_length, 10);
+        assert_eq!(node_links(&w, id, 1)[0].link_length, 10);
+
+        // undo puts the lengths back, redo sets them again
+        w.undo_redo(false);
+        assert_eq!(node_links(&w, id, 2)[0].link_length, 0);
+        assert_eq!(node_links(&w, id, 0)[1].link_length, 0);
+        w.undo_redo(true);
+        assert_eq!(node_links(&w, id, 2)[0].link_length, 6);
+        assert_eq!(node_links(&w, id, 0)[1].link_length, 6);
+    }
+
+    /// A train node of the game: its track joins the project, the copy goes right after the
+    /// original with the same type and position, moves go through the project and undo works.
+    #[test]
+    fn train_nodes_clone_and_move_through_the_project() {
+        use cw_formats::trains::{TrainTrack as GameTrack, TrainTrackNode};
+        let node = |x: f32, t: i32| TrainTrackNode {
+            position: Vec3::new(x, 0.0, 0.0),
+            node_type: t,
+            index: 0,
+        };
+        let track = GameTrack {
+            filename: "common.rpf\\data\\levels\\gta5\\trains_unit1.dat".into(),
+            nodes: vec![node(0.0, 0), node(10.0, 2), node(20.0, 0)],
+            ..Default::default()
+        };
+        crate::world::project_items::set_game_trains(std::sync::Arc::new(
+            cw_world::trains::Trains {
+                tracks: vec![track],
+            },
+        ));
+        let mut w = ProjectWindow {
+            project: Some(Project::new()),
+            ..Default::default()
+        };
+        let src = W::TrainNode { track: 0, node: 1 };
+        let done = w.clone_world_items(&[src]).expect("clone a train node");
+        assert_eq!(done.refs, vec![W::TrainNode { track: 0, node: 2 }]);
+        let p = w.project.as_ref().unwrap();
+        let e = p
+            .files
+            .iter()
+            .find(|e| e.kind == ProjectFileKind::Trains)
+            .expect("the track joined the project");
+        assert_eq!(e.name, "trains_unit1.dat");
+        let id = e.id;
+        let nodes = &e.data.trains().unwrap().nodes;
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[2], nodes[1]);
+        assert_eq!(nodes[3].position.x, 20.0);
+
+        // moving the copy (what the world view reports at the end of a drag)
+        let ed = move_edit(
+            done.refs[0].clone(),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(12.0, 3.0, 0.0),
+            9,
+            wsel::EditHistory::New,
+        );
+        w.undo.tag = ed.step;
+        w.apply_world_edit(&ed);
+        w.undo.tag = None;
+        let pos = |w: &ProjectWindow| {
+            w.project
+                .as_ref()
+                .unwrap()
+                .entry(id)
+                .unwrap()
+                .data
+                .trains()
+                .unwrap()
+                .nodes[2]
+                .position
+        };
+        assert_eq!(pos(&w), Vec3::new(12.0, 3.0, 0.0));
+        // the world view's undo pops that step; the original node never moved
+        let rest = w.pop_world_history(vec![move_edit(
+            done.refs[0].clone(),
+            Vec3::new(12.0, 3.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            9,
+            wsel::EditHistory::Undo,
+        )]);
+        assert!(rest.is_empty());
+        assert_eq!(pos(&w), Vec3::new(10.0, 0.0, 0.0));
+        let n1 = w
+            .project
+            .as_ref()
+            .unwrap()
+            .entry(id)
+            .unwrap()
+            .data
+            .trains()
+            .unwrap()
+            .nodes[1]
+            .position;
+        assert_eq!(n1, Vec3::new(10.0, 0.0, 0.0));
+    }
+
+    /// A navmesh point of the game: its navmesh joins the project (`navmesh[x][y].ynv`) and the
+    /// move goes through the project; CodeWalker cannot copy navmesh items.
+    #[test]
+    fn nav_points_move_through_the_project_but_are_not_cloned() {
+        let mut f = cw_formats::YnvFile::default();
+        f.points.push(cw_formats::ynv::YnvPoint {
+            raw: Default::default(),
+            index: 0,
+            position: Vec3::new(5.0, 6.0, 7.0),
+        });
+        crate::world::project_items::set_game_ynvs(&[((3, 4), std::sync::Arc::new(f))]);
+        let mut w = ProjectWindow {
+            project: Some(Project::new()),
+            ..Default::default()
+        };
+        let pt = W::NavPoint {
+            cell: (3, 4),
+            index: 0,
+        };
+        assert!(w.clone_world_items(std::slice::from_ref(&pt)).is_err());
+        let ed = move_edit(
+            pt,
+            Vec3::new(5.0, 6.0, 7.0),
+            Vec3::new(8.0, 9.0, 10.0),
+            4,
+            wsel::EditHistory::New,
+        );
+        w.apply_world_edit(&ed);
+        let p = w.project.as_ref().unwrap();
+        let e = p.files.iter().find(|e| e.data.ynv().is_some()).unwrap();
+        assert_eq!(e.name, "navmesh[3][4].ynv");
+        assert_eq!(
+            e.data.ynv().unwrap().points[0].position,
+            Vec3::new(8.0, 9.0, 10.0)
+        );
+        assert_eq!(
+            project_to_world(
+                p,
+                ItemRef {
+                    file: e.id,
+                    kind: ItemKind::YnvPoint,
+                    index: 0
+                }
+            ),
+            Some(W::NavPoint {
+                cell: (3, 4),
+                index: 0
+            })
+        );
     }
 
     #[test]
@@ -848,5 +1241,52 @@ mod tests {
         assert_eq!(a.position(), b.position());
         w.apply_clone_op(CloneOp::Undo(done.id));
         assert_eq!(entity_count(&w, id), count);
+    }
+
+    /// Real game data: the game's train tracks join the project when a node is cloned and moved,
+    /// the file saves back as the game's text format with the extra node. Needs `GTA_FOLDER`.
+    #[test]
+    #[ignore = "needs GTA_FOLDER"]
+    fn real_game_train_node_clone_and_move() {
+        let Ok(folder) = std::env::var("GTA_FOLDER") else {
+            eprintln!("GTA_FOLDER not set");
+            return;
+        };
+        cw_crypto::GtaKeys::load_for_game(&folder, false, None).expect("keys");
+        let opts = cw_rpf::manager::RpfManagerOptions::default();
+        let rpf =
+            cw_rpf::RpfManager::init_with_progress(&folder, &opts, &|_| {}).expect("rpf init");
+        let trains = std::sync::Arc::new(cw_world::trains::Trains::load(&rpf));
+        assert!(!trains.tracks.is_empty(), "no train tracks");
+        let (ti, t) = trains
+            .tracks
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.nodes.len() > 3)
+            .expect("a track with nodes");
+        let n = t.nodes.len();
+        crate::world::project_items::set_game_trains(trains.clone());
+        let mut w = ProjectWindow {
+            project: Some(Project::new()),
+            ..Default::default()
+        };
+        let done = w
+            .clone_world_items(&[W::TrainNode { track: ti, node: 2 }])
+            .expect("clone");
+        assert_eq!(done.refs, vec![W::TrainNode { track: ti, node: 3 }]);
+        let p = w.project.as_ref().unwrap();
+        let e = p
+            .files
+            .iter()
+            .find(|e| e.kind == ProjectFileKind::Trains)
+            .unwrap();
+        let tr = e.data.trains().unwrap();
+        assert_eq!(tr.nodes.len(), n + 1);
+        assert_eq!(tr.nodes[3], tr.nodes[2]);
+        assert_eq!(tr.nodes[4].position, t.nodes[3].position);
+        // the text file has one more node and parses back
+        let back = crate::project::trains::TrainTrack::parse(&tr.to_text());
+        assert_eq!(back.nodes.len(), n + 1);
+        eprintln!("{}: {} -> {} nodes", e.name, n, back.nodes.len());
     }
 }

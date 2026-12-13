@@ -149,6 +149,9 @@ struct Converted {
     keys: Vec<u64>,
     extras: Option<Arc<render_extras::ModelExtras>>,
     mesh_extras: Vec<cw_render::MeshExtras>,
+    /// Geometry buffers and textures created by the conversion worker, so the UI thread only
+    /// builds the materials.
+    prepared: Option<cw_render::PreparedModel>,
 }
 
 enum State {
@@ -583,7 +586,7 @@ impl WorldView {
         }));
     }
 
-    fn poll_conversions(&mut self, renderer: &mut Renderer) {
+    fn poll_conversions(&mut self, renderer: &mut Renderer, laps: &mut stats::Laps) {
         let mut i = 0;
         while i < self.jobs.len() {
             if let Some(r) = self.jobs[i].1.poll() {
@@ -617,7 +620,10 @@ impl WorldView {
                 }
                 continue;
             }
-            let id = renderer.upload_model_with_extras(&c.model, c.mesh_extras);
+            let id = match c.prepared {
+                Some(p) => renderer.upload_prepared(&c.model, p, c.mesh_extras),
+                None => renderer.upload_model_with_extras(&c.model, c.mesh_extras),
+            };
             up.models += 1;
             up.meshes += c.model.meshes.len() as u32;
             // textures the model asked for as cached references that the renderer evicted in
@@ -656,6 +662,7 @@ impl WorldView {
         up.textures = renderer.texture_count().saturating_sub(textures_before) as u32;
         up.waiting = self.ready.len() as u32;
         self.prof.uploads = up;
+        laps.lap("conversion + upload");
         // eviction
         if self.slots.len() > MAX_MODELS {
             let cutoff = self.frame.saturating_sub(300);
@@ -668,6 +675,7 @@ impl WorldView {
             });
         }
         self.enforce_gpu_budget(renderer);
+        laps.lap("gpu budget");
     }
 
     /// Unload models over the geometry / texture limits (CodeWalker `RenderableCache.UnloadProc`
@@ -840,6 +848,7 @@ impl WorldView {
         self.scene.clear();
         self.instance_entities.clear();
         let supports_bc = renderer.supports_bc();
+        let uploader = renderer.uploader();
         // skeletons / drawable lights of the drawn instances ("Show skeletons", "HD lights")
         let hd_lights_on = po.hd_lights && self.env.options.deferred;
         let want_extras = po.show_skeletons || hd_lights_on;
@@ -892,10 +901,13 @@ impl WorldView {
                     let arch = e.archetype_hash;
                     let txd = e.archetype.texture_dict();
                     let known = self.known_textures.clone();
+                    let uploader = uploader.clone();
                     let job = Pending::spawn(ctx, "converting", move || {
                         convert_world_drawable_ex(&cache, &dr, arch, txd, supports_bc, &known, true)
                             .map(|(model, keys, extras, mesh_extras)| Converted {
                                 id,
+                                prepared: (!model.meshes.is_empty())
+                                    .then(|| uploader.prepare(&model, &mesh_extras)),
                                 model,
                                 keys,
                                 extras,
@@ -933,13 +945,13 @@ impl WorldView {
             cam,
             self.options.hour,
             &self.known_textures,
+            laps,
         );
         (
             self.fx.toggles.water,
             self.fx.toggles.lod_lights,
             self.fx.toggles.distant_lights,
         ) = toggles;
-        laps.lap("fx streaming");
         // skeletons and HD lights (render_extras.rs)
         let eye = self.viewport.camera.eye();
         if po.show_skeletons {
@@ -1162,8 +1174,7 @@ impl WorldView {
         self.panel_apply_renderer(renderer, toasts);
         self.frame += 1;
         laps.lap("panel");
-        self.poll_conversions(renderer);
-        laps.lap("conversion + upload");
+        self.poll_conversions(renderer, &mut laps);
         self.viewport.options.sun_dir = sun_direction(self.options.hour);
         if let State::Ready { cache, .. } = &self.state {
             let cache = cache.clone();

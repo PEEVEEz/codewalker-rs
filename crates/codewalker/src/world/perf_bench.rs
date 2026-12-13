@@ -302,7 +302,10 @@ impl Bench {
     }
 
     fn busy(&self) -> bool {
-        if !self.world.jobs.is_empty() || !self.world.ready.is_empty() {
+        if !self.world.jobs.is_empty()
+            || !self.world.ready.is_empty()
+            || self.world.fx.lights_busy()
+        {
             return true;
         }
         match &self.world.state {
@@ -380,14 +383,14 @@ fn photo_cams(user: Option<[f32; 3]>) -> Vec<(&'static str, Vec3, f32, f32)> {
     v
 }
 
-/// `(median, p95)` of a list.
-fn stats_of(v: &mut [f64]) -> (f64, f64) {
+/// `(median, p95, p99, max)` of a list.
+fn stats_of(v: &mut [f64]) -> (f64, f64, f64, f64) {
     if v.is_empty() {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0);
     }
     v.sort_by(|a, b| a.total_cmp(b));
     let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-    (at(0.5), at(0.95))
+    (at(0.5), at(0.95), at(0.99), v[v.len() - 1])
 }
 
 /// Print and return the summary table of a phase.
@@ -403,18 +406,20 @@ fn summarize(name: &str, recs: &[Rec]) -> String {
         }
     }
     let mut s = format!(
-        "\n== {name}: {} frames\n{:<44} {:>9} {:>9}\n",
+        "\n== {name}: {} frames\n{:<44} {:>9} {:>9} {:>9} {:>9}\n",
         recs.len(),
         "section",
         "median",
-        "p95"
+        "p95",
+        "p99",
+        "max"
     );
     for k in &order {
         let v = vals.get_mut(k).expect("key");
         // sections that do not run every frame count as 0 in the frames without them
         v.resize(recs.len(), 0.0);
-        let (m, p) = stats_of(v);
-        s.push_str(&format!("{k:<44} {m:>9.2} {p:>9.2}\n"));
+        let (m, p, p99, mx) = stats_of(v);
+        s.push_str(&format!("{k:<44} {m:>9.2} {p:>9.2} {p99:>9.2} {mx:>9.2}\n"));
     }
     let mut wall: Vec<f64> = recs
         .iter()
@@ -424,13 +429,19 @@ fn summarize(name: &str, recs: &[Rec]) -> String {
                 .map(|x| x.1)
         })
         .collect();
-    let (m, p) = stats_of(&mut wall);
+    let (m, p, p99, mx) = stats_of(&mut wall);
     let mean = wall.iter().sum::<f64>() / wall.len().max(1) as f64;
+    // hitches: frames over twice the median
+    let hitches = wall.iter().filter(|&&w| w > 2.0 * m).count();
     s.push_str(&format!(
-        "fps (serial cpu + gpu): median {:.1}, p95 frame {:.1} ms, mean {:.1} fps\n",
+        "fps (serial cpu + gpu): median {:.1}, p95 frame {:.1} ms, mean {:.1} fps\n\
+         hitches: p99 frame {:.1} ms, worst frame {:.1} ms, {} frames over 2x the median\n",
         1000.0 / m.max(1e-3),
         p,
-        1000.0 / mean.max(1e-3)
+        1000.0 / mean.max(1e-3),
+        p99,
+        mx,
+        hitches
     ));
     print!("{s}");
     s

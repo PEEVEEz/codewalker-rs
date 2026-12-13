@@ -665,9 +665,27 @@ impl Renderer {
     }
 
     /// Record the depth passes of the cascades prepared by [`Renderer::shadows_prepare`].
+    /// Where the cascades are split between the two shadow command buffers recorded in
+    /// parallel: about half of the batches each.
+    pub(super) fn shadows_split(&self) -> usize {
+        let s = &self.shadows;
+        let n = s.batches.len().min(s.layer_views.len());
+        let total: usize = s.batches.iter().take(n).map(|b| b.len()).sum();
+        let mut acc = 0;
+        for (i, b) in s.batches.iter().take(n).enumerate() {
+            acc += b.len();
+            if acc * 2 >= total {
+                return i + 1;
+            }
+        }
+        n
+    }
+
+    /// Record the shadow cascades `cascades` (one depth pass each).
     pub(super) fn shadows_encode(
         &self,
         enc: &mut wgpu::CommandEncoder,
+        cascades: std::ops::Range<usize>,
         stats: &mut super::FrameStats,
     ) {
         let s = &self.shadows;
@@ -675,7 +693,13 @@ impl Renderer {
             return;
         }
         let ibuf = s.instance_buf.get();
-        for (i, batches) in s.batches.iter().enumerate() {
+        for (i, batches) in s
+            .batches
+            .iter()
+            .enumerate()
+            .skip(cascades.start)
+            .take(cascades.len())
+        {
             let Some(view) = s.layer_views.get(i) else {
                 break;
             };

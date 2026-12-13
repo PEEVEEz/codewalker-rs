@@ -72,11 +72,92 @@ impl ProjectWindow {
     pub(super) fn ensure_world_item_file(&mut self, item: &W) {
         match item {
             W::Audio { file, .. } => self.add_game_audio(*file),
+            W::TrainNode { track, .. } => self.add_game_train(*track),
+            W::NavPoint { cell, .. } => self.add_game_navmesh(*cell),
             W::ScenarioPoint { region, .. }
             | W::ScenarioEntityPoint { region, .. }
             | W::ScenarioNode { region, .. } => self.add_game_scenario(*region),
             _ => {}
         }
+    }
+
+    /// The game's train track `track` joins the project as its node file (`trainsN.dat`).
+    fn add_game_train(&mut self, track: usize) {
+        let Some(name) = super::game_train_file(track) else {
+            return;
+        };
+        let present = self.project.as_ref().is_some_and(|p| {
+            p.files
+                .iter()
+                .any(|e| e.kind == ProjectFileKind::Trains && e.name.eq_ignore_ascii_case(&name))
+        });
+        if present {
+            return;
+        }
+        let Some(game) = crate::world::project_items::game_trains() else {
+            return;
+        };
+        let Some(t) = game.tracks.get(track) else {
+            return;
+        };
+        let data = super::trains::TrainTrack {
+            filename: name.clone(),
+            train_config_name: t.train_config_name.clone(),
+            is_ping_pong_track: t.is_ping_pong_track,
+            stops_at_stations: t.stops_at_stations,
+            mp_stops_at_stations: t.mp_stops_at_stations,
+            speed: t.speed,
+            braking_dist: t.braking_dist,
+            nodes: t
+                .nodes
+                .iter()
+                .map(|n| super::trains::TrainNode {
+                    position: n.position,
+                    node_type: n.node_type,
+                })
+                .collect(),
+        };
+        let p = self.ensure_project();
+        let path = p.file.full_path(&name);
+        if let Some(id) = p.add_entry(
+            ProjectFileKind::Trains,
+            name.clone(),
+            path,
+            FileData::Trains(Box::new(data)),
+        ) {
+            p.set_changed(id);
+            self.current.insert(ProjectFileKind::Trains, id);
+            self.status = format!("Added {name} to the project");
+        }
+        self.dirty = true;
+    }
+
+    /// The game's navmesh of a grid cell joins the project (`navmesh[x][y].ynv`).
+    fn add_game_navmesh(&mut self, cell: (i32, i32)) {
+        let present = self
+            .project
+            .as_ref()
+            .is_some_and(|p| p.files.iter().any(|e| super::ynv_cell(e) == Some(cell)));
+        if present {
+            return;
+        }
+        let Some(f) = crate::world::project_items::game_ynv(cell) else {
+            return;
+        };
+        let name = format!("navmesh[{}][{}].ynv", cell.0, cell.1);
+        let p = self.ensure_project();
+        let path = p.file.full_path(&name);
+        if let Some(id) = p.add_entry(
+            ProjectFileKind::Ynv,
+            name.clone(),
+            path,
+            FileData::Ynv(Box::new((*f).clone())),
+        ) {
+            p.set_changed(id);
+            self.current.insert(ProjectFileKind::Ynv, id);
+            self.status = format!("Added {name} to the project");
+        }
+        self.dirty = true;
     }
 
     fn add_game_audio(&mut self, hash: u32) {
@@ -418,6 +499,8 @@ mod tests {
             before: t,
             after: t,
             finished: true,
+            step: None,
+            history: wsel::EditHistory::New,
         }
     }
 

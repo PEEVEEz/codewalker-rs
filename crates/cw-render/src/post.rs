@@ -12,7 +12,7 @@
 //!
 //! This file is compiled as a child module of `renderer` (`#[path]`).
 
-use std::cell::Cell;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -76,7 +76,7 @@ pub(super) struct PostTarget {
     adapted: [(wgpu::Texture, wgpu::TextureView); 2],
     bloom_a: (wgpu::Texture, wgpu::TextureView),
     bloom_b: (wgpu::Texture, wgpu::TextureView),
-    state: Cell<AdaptState>,
+    state: Mutex<AdaptState>,
 }
 
 impl PostTarget {
@@ -99,7 +99,7 @@ impl PostTarget {
             adapted,
             bloom_a: texture(device, "cw bloom", bw, bh, COLOR_FORMAT),
             bloom_b: texture(device, "cw bloom", bw, bh, COLOR_FORMAT),
-            state: Cell::new(AdaptState::default()),
+            state: Mutex::new(AdaptState::default()),
         }
     }
 }
@@ -300,7 +300,7 @@ impl Renderer {
     /// Write the post uniform for `target` (eye adaptation blend factor). Call before recording.
     pub(super) fn post_prepare(&self, target: &RenderTarget) {
         let hdr = self.hdr_active();
-        let mut st = target.post.state.get();
+        let mut st = *target.post.state.lock().unwrap_or_else(|e| e.into_inner());
         let blend = if hdr {
             let now = Instant::now();
             let b = match st.last {
@@ -313,7 +313,7 @@ impl Renderer {
             st.last = None;
             1.0
         };
-        target.post.state.set(st);
+        *target.post.state.lock().unwrap_or_else(|e| e.into_inner()) = st;
         let bloom = self.env.env.as_ref().is_none_or(|e| e.bloom);
         let u = PostUniform {
             params: [
@@ -337,11 +337,11 @@ impl Renderer {
             run(enc, "cw post copy", &p.final_pass, &bg, &target.color_view);
             return;
         }
-        let mut st = t.state.get();
+        let mut st = *t.state.lock().unwrap_or_else(|e| e.into_inner());
         let prev = st.current;
         let cur = 1 - prev;
         st.current = cur;
-        t.state.set(st);
+        *t.state.lock().unwrap_or_else(|e| e.into_inner()) = st;
 
         // 1. luminance grid + reduction
         let bg = p.bind_group(dev, &t.hdr_view, None, &t.bloom_b.1);

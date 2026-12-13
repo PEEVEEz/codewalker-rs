@@ -24,7 +24,7 @@
 //!
 //! This file is compiled as a child module of `renderer` (`#[path]`).
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
@@ -241,10 +241,70 @@ impl GBuffer {
     }
 }
 
+/// The part of the G-buffer pass a command buffer records. The pass draws the plain meshes of
+/// all instance batches, then the material variants of all batches, then the blended meshes; a
+/// part records the plain meshes of the batches `plain`, the variants of the batches `variants`
+/// and (`blended`) the blended meshes. The first part clears the targets, the second loads
+/// them: recorded in two parts on two threads the G-buffer gets the same draws in the same
+/// order.
+pub(super) struct GbufferPart {
+    pub(super) plain: std::ops::Range<usize>,
+    pub(super) variants: std::ops::Range<usize>,
+    pub(super) blended: bool,
+    pub(super) clear: bool,
+}
+
+impl GbufferPart {
+    /// The whole pass.
+    pub(super) fn whole() -> Self {
+        Self {
+            plain: 0..usize::MAX,
+            variants: 0..usize::MAX,
+            blended: true,
+            clear: true,
+        }
+    }
+
+    /// The two parts of a pass split after `at` of its draw steps (the plain meshes of each
+    /// of the `n` batches, then the variants of each batch, then the blended meshes).
+    pub(super) fn split(at: usize, n: usize) -> [Self; 2] {
+        let (plain, variants) = if at <= n { (at, 0) } else { (n, at - n) };
+        [
+            Self {
+                plain: 0..plain,
+                variants: 0..variants,
+                blended: false,
+                clear: true,
+            },
+            Self {
+                plain: plain..usize::MAX,
+                variants: variants..usize::MAX,
+                blended: true,
+                clear: false,
+            },
+        ]
+    }
+}
+
+/// Smallest pass (recording cost of [`Renderer::draw_costs`]) recorded in two parts.
+pub(super) const PASS_SPLIT_MIN: usize = 1500;
+
+/// The number of `steps` whose sum first reaches half of `total`.
+pub(super) fn split_at_half(steps: &[usize], total: usize) -> usize {
+    let mut acc = 0;
+    for (i, s) in steps.iter().enumerate() {
+        acc += s;
+        if acc * 2 >= total {
+            return i + 1;
+        }
+    }
+    steps.len()
+}
+
 /// Per target deferred state (field of [`RenderTarget`]).
 #[derive(Default)]
 pub(super) struct DeferredTarget {
-    gbuffer: OnceCell<GBuffer>,
+    gbuffer: OnceLock<GBuffer>,
 }
 
 /// Deferred shading pipelines and the light list (field `deferred` of the renderer).
@@ -553,15 +613,17 @@ impl Renderer {
         blend_start: u32,
         opts: &ViewOptions,
         rm_on: bool,
+        part: &GbufferPart,
         stats: &mut super::FrameStats,
     ) -> crate::fx::FxStats {
         let cull = opts.backface_cull;
-        let gb = target
-            .deferred
-            .gbuffer
-            .get_or_init(|| GBuffer::new(&self.device, target.width, target.height));
+        let gb = self.gbuffer_of(target);
         let clear = wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            load: if part.clear {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            },
             store: wgpu::StoreOp::Store,
         };
         let attach = |view| {
@@ -582,7 +644,11 @@ impl Renderer {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &target.depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
+                    load: if part.clear {
+                        wgpu::LoadOp::Clear(0.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -594,6 +660,10 @@ impl Renderer {
         pass.set_bind_group(0, &self.globals_bg, &[]);
         stats.bind_group_sets += 1;
         let calls_before = stats.draw_calls;
+        let sub = |r: &std::ops::Range<usize>| {
+            &batches[r.start.min(batches.len())..r.end.min(batches.len())]
+        };
+        let plain = sub(&part.plain);
         let mut fx = crate::fx::FxStats::default();
         if rm_on {
             // render modes: their own pipelines for every mesh (the variants are off)
@@ -622,7 +692,7 @@ impl Renderer {
                 stats.pipeline_sets += 1;
                 stats.buffer_sets += 1;
                 let mut bound = super::BoundGeometry::default();
-                for &(mid, first, n) in batches {
+                for &(mid, first, n) in plain {
                     let Some(model) = self.models.get(&mid) else {
                         continue;
                     };
@@ -643,7 +713,12 @@ impl Renderer {
                 }
             }
             // material variants (terrain, tint, specular, emissive, billboards)
-            fx.variant_meshes += self.fx_draw_gbuffer(&mut pass, batches, ibuf, cull, stats);
+            fx.variant_meshes +=
+                self.fx_draw_gbuffer(&mut pass, sub(&part.variants), ibuf, cull, stats);
+        }
+        if !part.blended {
+            stats.gbuffer_draw_calls += stats.draw_calls - calls_before;
+            return fx;
         }
         // decals, grass, water, alpha blended and glass meshes blended into the G-buffer
         let more =
@@ -655,6 +730,78 @@ impl Renderer {
         fx.add(&more);
         stats.gbuffer_draw_calls += stats.draw_calls - calls_before;
         fx
+    }
+
+    /// The G-buffer of `target`, created on first use. `render` creates it before the passes
+    /// are recorded on their threads: the lighting pass reads it while the G-buffer pass is
+    /// still being recorded.
+    pub(super) fn gbuffer_of<'a>(&self, target: &'a RenderTarget) -> &'a GBuffer {
+        target
+            .deferred
+            .gbuffer
+            .get_or_init(|| GBuffer::new(&self.device, target.width, target.height))
+    }
+
+    /// The recording cost of the draws of a frame (in units of about a buffer or bind group set):
+    /// `(plain meshes of each batch, material variants of each batch, blended meshes)`. Used
+    /// to split a pass between two command buffers recorded in parallel.
+    pub(super) fn draw_costs(
+        &self,
+        batches: &[(ModelId, u32, u32)],
+        blended: &[(f32, ModelId, super::InstanceRaw)],
+    ) -> (Vec<usize>, Vec<usize>, usize) {
+        // a plain mesh binds its material (the geometry is mostly shared), a variant two
+        // groups and three or four buffers
+        const PLAIN: usize = 2;
+        const VARIANT: usize = 5;
+        const BLENDED: usize = 3;
+        let mut plain = Vec::with_capacity(batches.len());
+        let mut variants = Vec::with_capacity(batches.len());
+        for (mid, _, _) in batches {
+            let (mut p, mut v) = (0, 0);
+            for m in self.models.get(mid).iter().flat_map(|m| m.meshes.iter()) {
+                if m.alpha_mode == AlphaMode::Blend {
+                    continue;
+                }
+                if self.fx_owns(m, false) {
+                    v += 1;
+                } else {
+                    p += 1;
+                }
+            }
+            plain.push(p * PLAIN);
+            variants.push(v * VARIANT);
+        }
+        let rest: usize = blended
+            .iter()
+            .filter_map(|(_, m, _)| self.models.get(m))
+            .map(|m| {
+                m.meshes
+                    .iter()
+                    .filter(|x| x.alpha_mode == AlphaMode::Blend)
+                    .count()
+            })
+            .sum::<usize>()
+            * BLENDED;
+        (plain, variants, rest)
+    }
+
+    /// Where the G-buffer pass is split between two command buffers recorded in parallel (a
+    /// step for [`GbufferPart::split`], about half of the pass's recording work before it),
+    /// `None` when the pass is small enough for one. The second part loads the targets the
+    /// first stored, which costs some GPU bandwidth, so small passes stay whole.
+    pub(super) fn gbuffer_split(
+        &self,
+        batches: &[(ModelId, u32, u32)],
+        blended: &[(f32, ModelId, super::InstanceRaw)],
+    ) -> Option<usize> {
+        let (mut steps, variants, rest) = self.draw_costs(batches, blended);
+        steps.extend(variants);
+        let total = steps.iter().sum::<usize>() + rest;
+        if total < PASS_SPLIT_MIN {
+            return None;
+        }
+        Some(split_at_half(&steps, total))
     }
 
     /// The scene colour pass of a deferred frame: sky and clouds, the directional light of the

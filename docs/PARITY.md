@@ -269,9 +269,38 @@ G-buffer keeps more precision (RGBA16F normals / parameters instead of RGBA8).
 - Editing (agent E5): Shift + drag clones (project required, one undo step; entities, MLO instances, car
   generators, box occluders, LOD lights, path nodes, scenario points / nodes / cluster / override points, audio
   items); cluster and override scenario points can be dragged; moved LOD light sprites update live.
-  Left: no clone for collision, navmesh, train nodes, grass, time cycle, interior child entities, ytyp / MLO items;
-  scenario overlay lines refresh after the drag; Shift + drag without a project is a plain drag (CodeWalker deselects).
+  Left (round 5 editing follow-up below): see "Round 5b".
+- Round 5b (editing follow-up). Checked against `WorldForm.CloneItem`, `ProjectForm.NewObject`:
+  CodeWalker only clones through `CanCopyPaste` items; `NewNavPoly` / `NewNavPoint` / `NewNavPortal` are
+  `TODO` stubs returning null (the selection is cleared), grass batches, time cycle modifiers, ytyp / MLO
+  archetype items and rooms / portals have no widget or clone in the world view. Shift + drag with no project
+  window is a plain drag (`CloneItem` does nothing without `ProjectForm`), not a deselect.
+  Done: train nodes clone (`TrainTrack.AddNode(afternode)`: copy right after the original, same type and
+  position) and move through the project (the game track joins as `trainsN.dat`); navmesh points move through
+  the project (game navmesh joins as `navmesh[x][y].ynv`), clone clears the selection like CodeWalker;
+  scenario points, chain edges, entity override lines, train and navmesh point markers follow a dragged item
+  live (`selection::live_drag_edits`); path link lengths follow `YndLink.UpdateLength` (cloned node: 0, then
+  distance, both directions, also through undo / redo); world and project undo share their steps (tagged
+  steps: a world undo / redo of a drag or clone pops / replays the project step, the project's own Ctrl + Z
+  moves the world's step too; a step with other project edits on top is applied as a new step).
+  Left: collision bounds / polys / vertices (the world view picks streamed triangles, not bounds / polys,
+  and has no mesh rebuild), navmesh polys / portals (no portal item, polys are not movable like in
+  CodeWalker's world), interior (MLO) child entities and ytyp items (the world draws the game's archetype,
+  not the project's ytyp), cluster sphere dragging (no cluster node item; CodeWalker's sphere does not follow
+  its points either), link lengths to nodes of other path files, Shift + drag with the project window open
+  but no project (the world view needs a project).
 - Viewers (agent V5): cutscene audio (dat54 sounds, AWC waves mixed with CodeWalker's pan matrix, follows play /
   seek / loop, volume). CodeWalker's cutscene lights and particles are empty methods, so neither draws them.
   YPT preview: textured sprites (own dictionary, then `core.ypt`) and evolution sliders, beyond CodeWalker.
 - `cargo test --release --workspace`: 515 passed, 0 failed (87 real-data tests ignored). Clippy 0 warnings.
+
+## Speed (agent P, 2026-12-13)
+
+Passes are recorded in parallel command buffers (shadow cascades, G-buffer halves, first half of the forward
+scene) and submitted in pass order, so draw order and the image stay identical (`tests/split_passes.rs`).
+Model / texture uploads are prepared on the conversion workers (`Renderer::uploader`), identical material
+uniform buffers are shared, LOD / distant light sprites are built on a background job, and evicted GPU resources
+are destroyed on a background thread (removed 120-200 ms warm hitches). Headless noon flight (RTX 4050 laptop):
+deferred 33 -> 53 fps, forward 35 -> 50 fps, warm worst frame ~160 -> ~65 ms, renderer CPU 15 -> 7.5 ms.
+Left: forward split is uneven; skinned meshes still prepared on the UI thread; wgpu `finish()` still ~15 ms
+spread over threads. `cargo test --release --workspace`: 525 passed, 0 failed (88 ignored); clippy 0 warnings.

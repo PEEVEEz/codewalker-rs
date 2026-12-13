@@ -467,6 +467,39 @@ fn ymap_remove_lod_light(y: &mut YmapFile, i: usize) -> Option<LodLight> {
     Some(l)
 }
 
+/// Length of a link between two positions (`YndLink.UpdateLength`: the distance, at most 255).
+pub fn ynd_link_length(a: Vec3, b: Vec3) -> u8 {
+    (b - a).length().min(255.0) as u8
+}
+
+/// `YndNode.UpdateLinkLengths`: after node `i` moved, set the length of each of its links and of
+/// the links of the other nodes of the file that lead back to it. Links to nodes of other files
+/// keep their length (the file only knows its own nodes).
+pub fn update_ynd_link_lengths(y: &mut cw_formats::YndFile, i: usize) {
+    let Some(node) = y.nodes.get(i) else { return };
+    let (area, id, pos) = (node.raw.area_id, node.raw.node_id, node.position);
+    let at: std::collections::HashMap<(u16, u16), Vec3> = y
+        .nodes
+        .iter()
+        .map(|n| ((n.raw.area_id, n.raw.node_id), n.position))
+        .collect();
+    for l in &mut y.nodes[i].links {
+        if let Some(t) = at.get(&(l.area_id, l.node_id)) {
+            l.link_length = ynd_link_length(pos, *t);
+        }
+    }
+    for n in &mut y.nodes {
+        let np = n.position;
+        for l in &mut n.links {
+            if l.area_id == area && l.node_id == id {
+                l.link_length = ynd_link_length(np, pos);
+            }
+        }
+    }
+    // links with the same node on both ends were set twice with the same value
+    sync_ynd_links(y);
+}
+
 /// Rebuild a ynd's flat link array and node link ids / counts from the per-node links (keeps
 /// the low 3 link count flag bits).
 pub fn sync_ynd_links(y: &mut cw_formats::YndFile) {
@@ -650,7 +683,13 @@ fn set_item_inner(p: &mut Project, r: ItemRef, v: &ItemValue) -> Option<()> {
         }
         (ItemKind::YndNode, ItemValue::YndNode(n)) => {
             let y = d.ynd_mut()?;
-            *y.nodes.get_mut(i)? = (**n).clone();
+            let slot = y.nodes.get_mut(i)?;
+            let moved = slot.position != n.position;
+            *slot = (**n).clone();
+            // `YndNode.SetPosition` -> `UpdateLinkLengths`
+            if moved {
+                update_ynd_link_lengths(y, i);
+            }
             sync_ynd_links(y);
         }
         (ItemKind::YnvPoly, ItemValue::YnvPoly(x)) => {

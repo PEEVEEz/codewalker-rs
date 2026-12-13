@@ -13,6 +13,33 @@ use eframe::wgpu;
 use super::*;
 use crate::gpu_cache::{GpuMemory, pop_scope};
 
+/// Drop `item` on a background thread. Destroying GPU resources is slow (driver calls, memory
+/// frees): an eviction of a few hundred models and textures at once took 100-200 ms of a frame.
+/// Only resources no submitted frame still needs go here (wgpu keeps those alive anyway).
+pub(crate) fn retire<T: Send + 'static>(item: T) {
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, channel};
+    type Item = Box<dyn Send>;
+    static TX: OnceLock<Option<Sender<Item>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = channel::<Item>();
+        std::thread::Builder::new()
+            .name("cw-render drop".into())
+            .spawn(move || {
+                for item in rx {
+                    drop(item);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let item: Item = Box::new(item);
+    // without the thread (or after it ended) drop here
+    if let Some(tx) = tx {
+        let _ = tx.send(item);
+    }
+}
+
 /// The wgpu error handler of the device: log instead of wgpu's default (panic). Validation
 /// errors stay visible as errors.
 pub(super) fn install_error_handler(device: &wgpu::Device) {
@@ -34,13 +61,54 @@ impl Renderer {
     /// ([`Renderer::has_model`] is false, instances using it are skipped) and
     /// [`GpuMemory::oom_events`] counts it.
     pub fn upload_model(&mut self, input: &ModelInput) -> ModelId {
+        self.upload_model_with(input, None)
+    }
+
+    /// [`Renderer::upload_model`] of a model whose geometry and textures a worker thread
+    /// created with [`Uploader::prepare`](super::Uploader::prepare) (`extras`: the render mode
+    /// streams it was prepared with, used again if the worker's allocations failed).
+    pub fn upload_prepared(
+        &mut self,
+        input: &ModelInput,
+        prepared: super::PreparedModel,
+        extras: Vec<crate::input::MeshExtras>,
+    ) -> ModelId {
+        self.rm.upload_extras = extras;
+        let id = self.upload_model_with(input, Some(prepared));
+        self.rm.upload_extras = Vec::new();
+        id
+    }
+
+    fn upload_model_with(
+        &mut self,
+        input: &ModelInput,
+        prepared: Option<super::PreparedModel>,
+    ) -> ModelId {
+        let mut geo = prepared.filter(|p| !p.failed).map(|p| {
+            self.pending_textures = p.textures;
+            p.geo
+        });
+        let id = self.upload_model_attempts(input, &mut geo);
+        self.pending_textures.clear();
+        id
+    }
+
+    fn upload_model_attempts(
+        &mut self,
+        input: &ModelInput,
+        geo: &mut Option<super::PreparedGeometry>,
+    ) -> ModelId {
         let mut attempt = 0;
         let mut reordered = false;
         loop {
             self.gpu.oom_flag = false;
             let missing_before = self.gpu.missing.len();
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let id = self.upload_model_inner(input);
+            let g = match geo.take() {
+                Some(g) => g,
+                None => self.uploader().geometry(input, &self.rm.upload_extras),
+            };
+            let id = self.upload_model_inner(input, &g);
             let err = pop_scope(scope);
             if err.is_none() && !self.gpu.oom_flag {
                 // the converter sends a texture's pixels with the first use it meets and a cached
@@ -56,16 +124,20 @@ impl Renderer {
                     reordered = true;
                     self.gpu.missing.truncate(missing_before);
                     self.remove_model(id);
+                    *geo = Some(g);
                     continue;
                 }
                 if self.textures.bytes() > self.gpu.texture_budget {
                     self.textures.trim(self.gpu.texture_budget);
+                    retire(self.textures.take_retired());
                 }
                 return id;
             }
             self.gpu.oom_flag = false;
             self.gpu.oom_events += 1;
             self.remove_model(id);
+            // a shared uniform may be one of the failed allocations
+            self.material_bufs.clear();
             let freed = self.textures.trim_idle();
             log::warn!(
                 "cw-render: out of GPU memory uploading a model ({} meshes){}; freed {} MB of idle textures",
@@ -164,6 +236,7 @@ impl Renderer {
     /// uploaded them. Textures a model uses are never evicted.
     pub fn trim_textures(&mut self) -> Vec<u64> {
         self.textures.trim(self.gpu.texture_budget);
+        retire(self.textures.take_retired());
         self.textures.take_evicted()
     }
 
