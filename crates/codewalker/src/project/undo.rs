@@ -97,6 +97,9 @@ pub struct UndoStep {
     pub merge_key: Option<String>,
     /// Time of the last merge (seconds, caller's clock).
     pub time: f64,
+    /// The step of the world view's history this one belongs to (a widget drag, a clone): an undo
+    /// or redo in one history pops the step of the same tag in the other.
+    pub world: Option<u64>,
 }
 
 /// What an undo / redo touched, for re-selecting it.
@@ -106,6 +109,8 @@ pub struct UndoResult {
     pub select: Option<ItemRef>,
     /// The file that changed.
     pub file: Option<FileId>,
+    /// The world tag of the step that was undone / redone.
+    pub world: Option<u64>,
 }
 
 /// The undo and redo stacks.
@@ -113,6 +118,8 @@ pub struct UndoResult {
 pub struct UndoStack {
     undo: Vec<UndoStep>,
     redo: Vec<UndoStep>,
+    /// Tag given to the steps pushed while it is set (see [`UndoStep::world`]).
+    pub tag: Option<u64>,
 }
 
 /// Seconds within which edits with the same merge key coalesce.
@@ -175,6 +182,16 @@ impl UndoStack {
         self.redo.iter().rev().map(|s| s.label.clone()).collect()
     }
 
+    /// World tag of the next undo step.
+    pub fn undo_tag(&self) -> Option<u64> {
+        self.undo.last().and_then(|s| s.world)
+    }
+
+    /// World tag of the next redo step.
+    pub fn redo_tag(&self) -> Option<u64> {
+        self.redo.last().and_then(|s| s.world)
+    }
+
     /// Label of the next redo step.
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|s| s.label.as_str())
@@ -195,11 +212,14 @@ impl UndoStack {
     /// Record an already applied step. Clears the redo stack. A step whose `merge_key` equals the
     /// top step's key and arrives within [`MERGE_WINDOW`] seconds is merged into it (keeping the
     /// top step's `before` states).
-    pub fn push(&mut self, step: UndoStep) {
+    pub fn push(&mut self, mut step: UndoStep) {
         if step.changes.is_empty() {
             return;
         }
         self.redo.clear();
+        if step.world.is_none() {
+            step.world = self.tag;
+        }
         if let (Some(top), Some(key)) = (self.undo.last_mut(), &step.merge_key)
             && top.merge_key.as_ref() == Some(key)
             && step.time - top.time <= MERGE_WINDOW
@@ -234,6 +254,7 @@ impl UndoStack {
                 after,
             }],
             time,
+            world: None,
         });
     }
 
@@ -248,6 +269,7 @@ impl UndoStack {
                 _ => None,
             };
         }
+        res.world = step.world;
         self.redo.push(step);
         Some(res)
     }
@@ -260,6 +282,7 @@ impl UndoStack {
             res.file = apply(p, c, true).or(res.file);
             res.select = c.item();
         }
+        res.world = step.world;
         self.undo.push(step);
         Some(res)
     }
@@ -309,6 +332,7 @@ pub fn do_changes(
         changes,
         merge_key: None,
         time: 0.0,
+        world: None,
     });
     files
 }
@@ -328,6 +352,7 @@ pub fn do_insert(
         changes: vec![Change::Insert { item, value }],
         merge_key: None,
         time: 0.0,
+        world: None,
     });
     Some(item)
 }
@@ -342,6 +367,7 @@ pub fn do_remove(p: &mut Project, undo: &mut UndoStack, label: &str, item: ItemR
         changes: vec![Change::Remove { item, value }],
         merge_key: None,
         time: 0.0,
+        world: None,
     });
     true
 }
@@ -396,6 +422,7 @@ pub fn do_file_op(
         }],
         merge_key: None,
         time: 0.0,
+        world: None,
     });
     true
 }

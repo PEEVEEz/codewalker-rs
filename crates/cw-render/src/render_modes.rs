@@ -214,7 +214,6 @@ pub(super) struct RmState {
     pub(super) anisotropic: bool,
     /// Extra streams of the model being uploaded (see `upload_model_with_extras`).
     pub(super) upload_extras: Vec<MeshExtras>,
-    pub(super) upload_idx: usize,
 }
 
 /// What [`Renderer::rm_begin`] changed for one frame; hand it to [`Renderer::rm_end`].
@@ -312,7 +311,6 @@ impl RmState {
             hd_lights: Vec::new(),
             anisotropic: true,
             upload_extras: Vec::new(),
-            upload_idx: 0,
         }
     }
 

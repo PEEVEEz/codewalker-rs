@@ -532,8 +532,9 @@ impl Overlays {
             let rpf = c.cache.rpf().clone();
             if let Some(t) = self.trains.get(move || Trains::load(&rpf)) {
                 if o.train_tracks {
-                    draw_trains(scene, &t.tracks);
+                    draw_trains(scene, &t.tracks, &super::selection::live_drag_edits());
                 }
+                super::project_items::set_game_trains(t.clone());
                 self.frame.trains = Some(t);
             }
         }
@@ -548,8 +549,9 @@ impl Overlays {
                             .merge_scenarios(regions, c.cam, 150.0, pr.hide_gtav_map);
                 }
                 if o.scenarios {
+                    let live = super::selection::live_drag_edits();
                     for r in &regions {
-                        draw_scenarios(scene, r, c.cam);
+                        draw_scenarios(scene, r, c.cam, &live);
                     }
                 }
                 self.frame.scenario_regions = regions;
@@ -779,8 +781,13 @@ impl Overlays {
                     scene.triangles.extend_from_slice(&g.tris);
                     scene.lines.extend_from_slice(&g.lines);
                     if self.opts.nav_points {
-                        for p in &f.points {
-                            cross_lines(scene, p.position, 0.4, [255, 255, 0, 255]);
+                        let live = super::selection::live_drag_edits();
+                        for (i, p) in f.points.iter().enumerate() {
+                            // a point being dragged is drawn where the mouse has it
+                            let pos = live
+                                .get(&super::selection::ItemRef::NavPoint { cell, index: i })
+                                .map_or(p.position, |t| t.position);
+                            cross_lines(scene, pos, 0.4, [255, 255, 0, 255]);
                         }
                         for pt in &f.portals {
                             scene.add_line(pt.position_from, pt.position_to, [255, 0, 255, 255]);
@@ -793,6 +800,7 @@ impl Overlays {
         if self.nav_geo.len() > 64 {
             self.nav_geo.clear();
         }
+        super::project_items::set_game_ynvs(&out);
         self.frame.ynvs = out;
     }
 
@@ -909,19 +917,33 @@ fn draw_car_gen(scene: &mut Scene, cg: &cw_meta::ymap::CCarGen) {
     scene.add_line(cg.position, tip, [255, 220, 40, 255]);
 }
 
-fn draw_trains(scene: &mut Scene, tracks: &[TrainTrack]) {
-    for t in tracks {
-        for w in t.nodes.windows(2) {
+fn draw_trains(
+    scene: &mut Scene,
+    tracks: &[TrainTrack],
+    live: &HashMap<super::selection::ItemRef, super::selection::Transform>,
+) {
+    use super::selection::ItemRef;
+    for (ti, t) in tracks.iter().enumerate() {
+        // the nodes being dragged are drawn where the mouse has them
+        let pos = |ni: usize| {
+            live.get(&ItemRef::TrainNode {
+                track: ti,
+                node: ni,
+            })
+            .map_or(t.nodes[ni].position, |x| x.position)
+        };
+        for (i, w) in t.nodes.windows(2).enumerate() {
             let (a, b) = (&w[0], &w[1]);
+            let (pa, pb) = (pos(i), pos(i + 1));
             // colour the two halves by their node colours like CodeWalker's vertex colours
-            let mid = (a.position + b.position) * 0.5;
-            scene.add_line(a.position, mid, a.colour());
-            scene.add_line(mid, b.position, b.colour());
+            let mid = (pa + pb) * 0.5;
+            scene.add_line(pa, mid, a.colour());
+            scene.add_line(mid, pb, b.colour());
         }
-        for n in &t.nodes {
+        for (i, n) in t.nodes.iter().enumerate() {
             cross_lines(
                 scene,
-                n.position,
+                pos(i),
                 if n.node_type == 0 { 0.8 } else { 2.0 },
                 n.colour(),
             );
@@ -934,9 +956,29 @@ pub fn entity_point_heading(q: glam::Vec4) -> f32 {
     (2.0 * (q.w * q.z + q.x * q.y)).atan2(1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 }
 
-fn draw_scenarios(scene: &mut Scene, r: &ScenarioRegion, cam: Vec3) {
-    for p in &r.points {
-        if (p.position - cam).length() > 400.0 {
+fn draw_scenarios(
+    scene: &mut Scene,
+    r: &ScenarioRegion,
+    cam: Vec3,
+    live: &HashMap<super::selection::ItemRef, super::selection::Transform>,
+) {
+    use super::selection::ItemRef;
+    // the items being dragged are drawn where the mouse has them (`live`), so the lines to and
+    // from them follow as in CodeWalker, where the dragged object itself moves
+    let rh = if live.is_empty() {
+        0
+    } else {
+        super::selection::region_hash(&r.def.name)
+    };
+    for (i, p) in r.points.iter().enumerate() {
+        let (position, direction) = match live.get(&ItemRef::ScenarioPoint {
+            region: rh,
+            point: i,
+        }) {
+            Some(t) => (t.position, t.rotation.to_euler(glam::EulerRot::ZYX).0),
+            None => (p.position, p.direction),
+        };
+        if (position - cam).length() > 400.0 {
             continue;
         }
         let col = if p.cluster.is_some() {
@@ -944,52 +986,80 @@ fn draw_scenarios(scene: &mut Scene, r: &ScenarioRegion, cam: Vec3) {
         } else {
             [80, 255, 160, 255]
         };
-        let d = Vec3::new(p.direction.cos(), p.direction.sin(), 0.0);
-        scene.add_line(p.position, p.position + Vec3::Z * 1.5, col);
+        let d = Vec3::new(direction.cos(), direction.sin(), 0.0);
+        scene.add_line(position, position + Vec3::Z * 1.5, col);
         scene.add_line(
-            p.position + Vec3::Z * 0.75,
-            p.position + Vec3::Z * 0.75 + d * 1.2,
+            position + Vec3::Z * 0.75,
+            position + Vec3::Z * 0.75 + d * 1.2,
             col,
         );
-        cross_lines(scene, p.position, 0.25, col);
+        cross_lines(scene, position, 0.25, col);
     }
     // points of entity overrides: a line to their entity, then the point like the others
     for e in &r.entity_points {
-        let pos = e.position;
+        let (pos, heading) = match live.get(&ItemRef::ScenarioEntityPoint {
+            region: rh,
+            entity: e.entity,
+            point: e.point,
+        }) {
+            Some(t) => (
+                t.position,
+                entity_point_heading(glam::Vec4::new(
+                    t.rotation.x,
+                    t.rotation.y,
+                    t.rotation.z,
+                    t.rotation.w,
+                )),
+            ),
+            None => (e.position, entity_point_heading(e.rotation)),
+        };
         if (pos - cam).length() > 400.0 {
             continue;
         }
         let col = [255, 120, 220, 255];
-        let heading = entity_point_heading(e.rotation);
         let d = Vec3::new(heading.cos(), heading.sin(), 0.0);
         scene.add_line(e.entity_position, pos, [255, 120, 220, 110]);
         scene.add_line(pos, pos + Vec3::Z * 1.5, col);
         scene.add_line(pos + Vec3::Z * 0.75, pos + Vec3::Z * 0.75 + d * 1.2, col);
         cross_lines(scene, pos, 0.25, col);
     }
+    // CodeWalker moves a cluster's sphere only with the cluster node itself, not with its points
     for c in &r.clusters {
         if (c.centre - cam).length() < 400.0 {
             sphere_lines(scene, c.centre, c.radius, [255, 200, 120, 120]);
         }
     }
+    let node_pos: Vec<Vec3> = r
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            live.get(&ItemRef::ScenarioNode {
+                region: rh,
+                node: i,
+            })
+            .map_or(n.position, |t| t.position)
+        })
+        .collect();
     for e in &r.edges {
-        let (Some(a), Some(b)) = (r.nodes.get(e.from as usize), r.nodes.get(e.to as usize)) else {
+        let (Some(&a), Some(&b)) = (node_pos.get(e.from as usize), node_pos.get(e.to as usize))
+        else {
             continue;
         };
-        if (a.position - cam).length() > 400.0 {
+        if (a - cam).length() > 400.0 {
             continue;
         }
-        scene.add_line(a.position, b.position, [255, 255, 80, 255]);
-        let dir = (b.position - a.position).normalize_or_zero();
-        let tip = (a.position + b.position) * 0.5 + dir;
+        scene.add_line(a, b, [255, 255, 80, 255]);
+        let dir = (b - a).normalize_or_zero();
+        let tip = (a + b) * 0.5 + dir;
         let side = dir.cross(Vec3::Z).normalize_or_zero() * 0.5;
         let back = tip - dir * 1.0;
         scene.add_line(tip, back + side, [255, 255, 80, 255]);
         scene.add_line(tip, back - side, [255, 255, 80, 255]);
     }
-    for n in &r.nodes {
-        if (n.position - cam).length() < 400.0 {
-            cross_lines(scene, n.position, 0.5, [255, 255, 255, 255]);
+    for n in &node_pos {
+        if (*n - cam).length() < 400.0 {
+            cross_lines(scene, *n, 0.5, [255, 255, 255, 255]);
         }
     }
 }
@@ -1243,5 +1313,122 @@ pub fn hash_name(h: u32) -> String {
         "-".into()
     } else {
         JenkIndex::global().name_or_hex(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::selection::{ItemRef, Transform, region_hash};
+    use cw_world::scenarios::{ScenarioChainEdge, ScenarioChainNode, ScenarioRegionDef};
+
+    fn region() -> ScenarioRegion {
+        let node = |x: f32| ScenarioChainNode {
+            position: Vec3::new(x, 0.0, 0.0),
+            ..Default::default()
+        };
+        ScenarioRegion {
+            def: ScenarioRegionDef {
+                name: "platform:/levels/gta5/scenario/ALTA".into(),
+                ..Default::default()
+            },
+            nodes: vec![node(0.0), node(10.0)],
+            edges: vec![ScenarioChainEdge {
+                from: 0,
+                to: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn has_point(scene: &Scene, p: Vec3) -> bool {
+        scene
+            .lines
+            .iter()
+            .any(|v| Vec3::from(v.position).distance(p) < 1e-4)
+    }
+
+    /// The chaining edges of a scenario region follow a node that is being dragged: the lines are
+    /// drawn to the live position, not to the position of the file (CodeWalker moves the node
+    /// itself, so the edge goes with it).
+    #[test]
+    fn scenario_edges_follow_a_node_that_is_dragged() {
+        let r = region();
+        let mut live = HashMap::new();
+        let mut scene = Scene::default();
+        draw_scenarios(&mut scene, &r, Vec3::ZERO, &live);
+        assert!(has_point(&scene, Vec3::new(10.0, 0.0, 0.0)));
+
+        let moved = Vec3::new(10.0, 25.0, 3.0);
+        live.insert(
+            ItemRef::ScenarioNode {
+                region: region_hash(&r.def.name),
+                node: 1,
+            },
+            Transform {
+                position: moved,
+                ..Transform::IDENTITY
+            },
+        );
+        let mut scene = Scene::default();
+        draw_scenarios(&mut scene, &r, Vec3::ZERO, &live);
+        assert!(has_point(&scene, moved), "the edge ends at the live node");
+        assert!(
+            !has_point(&scene, Vec3::new(10.0, 0.0, 0.0)),
+            "nothing is drawn at the old position"
+        );
+        // the other end stays
+        assert!(has_point(&scene, Vec3::ZERO));
+    }
+
+    /// Live positions of points and entity override points are used for their markers.
+    #[test]
+    fn scenario_points_are_drawn_at_their_live_position() {
+        let mut r = region();
+        r.points.push(cw_world::scenarios::ScenarioPoint {
+            position: Vec3::new(1.0, 1.0, 1.0),
+            ..Default::default()
+        });
+        r.entity_points
+            .push(cw_world::scenarios::ScenarioEntityPoint {
+                entity: 0,
+                point: 0,
+                entity_position: Vec3::new(50.0, 0.0, 0.0),
+                position: Vec3::new(51.0, 0.0, 0.0),
+                rotation: glam::Vec4::new(0.0, 0.0, 0.0, 1.0),
+            });
+        let rh = region_hash(&r.def.name);
+        let at = |p: Vec3| Transform {
+            position: p,
+            ..Transform::IDENTITY
+        };
+        let live: HashMap<_, _> = [
+            (
+                ItemRef::ScenarioPoint {
+                    region: rh,
+                    point: 0,
+                },
+                at(Vec3::new(7.0, 8.0, 9.0)),
+            ),
+            (
+                ItemRef::ScenarioEntityPoint {
+                    region: rh,
+                    entity: 0,
+                    point: 0,
+                },
+                at(Vec3::new(60.0, 1.0, 2.0)),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut scene = Scene::default();
+        draw_scenarios(&mut scene, &r, Vec3::ZERO, &live);
+        assert!(has_point(&scene, Vec3::new(7.0, 8.0, 9.0)));
+        assert!(!has_point(&scene, Vec3::new(1.0, 1.0, 1.0)));
+        assert!(has_point(&scene, Vec3::new(60.0, 1.0, 2.0)));
+        // the line to the entity goes to the live point
+        assert!(has_point(&scene, Vec3::new(50.0, 0.0, 0.0)));
+        assert!(!has_point(&scene, Vec3::new(51.0, 0.0, 0.0)));
     }
 }

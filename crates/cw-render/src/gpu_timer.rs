@@ -81,6 +81,12 @@ impl CpuLaps {
         self.last = now;
     }
 
+    /// A section that ran in parallel with the laps (on a worker thread), in milliseconds; not
+    /// part of the lap sequence.
+    pub(crate) fn parallel(&mut self, name: &'static str, ms: f32) {
+        self.laps.push((name, ms));
+    }
+
     pub(crate) fn finish(self) -> (Vec<(&'static str, f32)>, f32) {
         (self.laps, self.start.elapsed().as_secs_f32() * 1000.0)
     }

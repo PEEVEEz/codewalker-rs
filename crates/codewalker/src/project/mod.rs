@@ -133,6 +133,8 @@ pub struct ProjectWindow {
     /// Clones made from the world view, for their undo / redo.
     clones: HashMap<u64, cloning::CloneRecord>,
     next_clone: u64,
+    /// Steps the project undid / redid itself (world tag, redo): the world view's history follows.
+    world_follow: Vec<(u64, bool)>,
 }
 
 impl Default for ProjectWindow {
@@ -157,6 +159,7 @@ impl Default for ProjectWindow {
             structure_changed: false,
             clones: HashMap::new(),
             next_clone: 1,
+            world_follow: Vec::new(),
         }
     }
 }
@@ -213,6 +216,25 @@ fn world_to_project(p: &Project, r: &wsel::ItemRef) -> Option<ItemRef> {
                 index: *node,
             })
         }
+        W::NavPoint { cell, index } => {
+            let e = p.files.iter().find(|e| ynv_cell(e) == Some(*cell))?;
+            Some(ItemRef {
+                file: e.id,
+                kind: ItemKind::YnvPoint,
+                index: *index,
+            })
+        }
+        W::TrainNode { track, node } => {
+            let name = game_train_file(*track)?;
+            let e = p.files.iter().find(|e| {
+                e.kind == ProjectFileKind::Trains && e.name.eq_ignore_ascii_case(&name)
+            })?;
+            Some(ItemRef {
+                file: e.id,
+                kind: ItemKind::TrainNode,
+                index: *node,
+            })
+        }
         W::Audio { file, index } => {
             let e = p.files.iter().find(|e| {
                 e.kind == ProjectFileKind::AudioRel
@@ -234,6 +256,34 @@ fn world_to_project(p: &Project, r: &wsel::ItemRef) -> Option<ItemRef> {
         }
         _ => None,
     }
+}
+
+/// The world grid cell of a project navmesh: the cell of `navmesh[x][y].ynv`, else the file's own.
+pub(super) fn ynv_cell(e: &model::ProjectEntry) -> Option<(i32, i32)> {
+    let y = e.data.ynv()?;
+    let n = e.name.to_ascii_lowercase();
+    let named = n
+        .strip_prefix("navmesh[")
+        .and_then(|r| r.strip_suffix("].ynv"))
+        .and_then(|r| r.split_once("]["))
+        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+    named.or(Some((y.cell_x() as i32, y.cell_y() as i32)))
+}
+
+/// File name of the game's train track `track` as the world view numbers them.
+pub(super) fn game_train_file(track: usize) -> Option<String> {
+    let t = crate::world::project_items::game_trains()?;
+    Some(crate::world::project_items::train_file_name(
+        &t.tracks.get(track)?.filename,
+    ))
+}
+
+/// The world view's number of the game train track stored in a file called `name`.
+fn game_train_index(name: &str) -> Option<usize> {
+    let t = crate::world::project_items::game_trains()?;
+    t.tracks.iter().position(|k| {
+        crate::world::project_items::train_file_name(&k.filename).eq_ignore_ascii_case(name)
+    })
 }
 
 /// The scenario item `index` of the project scenario file for the world region `region`.
@@ -288,6 +338,14 @@ fn project_to_world(p: &Project, r: ItemRef) -> Option<wsel::ItemRef> {
         }),
         ItemKind::YndNode => Some(W::PathNode {
             cell: e.data.ynd()?.area_id(),
+            node: r.index,
+        }),
+        ItemKind::YnvPoint => Some(W::NavPoint {
+            cell: ynv_cell(e)?,
+            index: r.index,
+        }),
+        ItemKind::TrainNode => Some(W::TrainNode {
+            track: game_train_index(&e.name)?,
             node: r.index,
         }),
         ItemKind::AudioItem if e.kind == ProjectFileKind::AudioRel => Some(W::Audio {
@@ -953,6 +1011,10 @@ impl ProjectWindow {
         };
         if let Some(r) = r {
             self.structure_changed = true;
+            if let Some(k) = r.world {
+                // the world view's history follows (see `sync_world`)
+                self.world_follow.push((k, redo));
+            }
             let sel = match (r.select, r.file) {
                 (Some(i), _) if get_item(p, i).is_some() => Sel::Item(i),
                 (_, Some(f)) => Sel::File(f),
@@ -973,42 +1035,22 @@ impl ProjectWindow {
             self.last_world_sel = primary;
             return;
         }
+        // the project undid / redid steps of the world view's history itself
+        for (k, redo) in std::mem::take(&mut self.world_follow) {
+            st.follow_project_history(k, redo);
+        }
         // Shift + drag clones, and the undo / redo of those clones, come first
         let cloned = self.handle_world_clones(st);
+        // the world view's own undo / redo pops the project steps recorded for the same world
+        // step; what finds none is applied like a new edit
+        let edits = self.pop_world_history(edits);
         for ed in edits {
             if !ed.finished {
                 continue;
             }
-            // edits of game ymaps add the ymap to the project (`OnWorldEntityModified`)
-            if let Some(h) = ed.item.ymap()
-                && h != 0 // Model view entities have no ymap
-                && self
-                    .project
-                    .as_ref()
-                    .is_some_and(|p| p.ymap_by_name_hash(h).is_none())
-            {
-                self.add_game_ymap(h);
-            }
-            // LOD lights, entity extensions and water quads have no item kind; audio and
-            // scenario files of the game join the project first (`world_items.rs`)
-            if self.apply_extra_world_edit(&ed) {
-                continue;
-            }
-            self.ensure_world_item_file(&ed.item);
-            let Some(p) = &mut self.project else {
-                return;
-            };
-            let Some(r) = world_to_project(p, &ed.item) else {
-                continue;
-            };
-            let Some(mut v) = get_item(p, r) else {
-                continue;
-            };
-            apply_transform(&mut v, &ed.after);
-            let label = format!("Move {}", kind_label(r.kind));
-            if undo::do_set(p, &mut self.undo, &label, r, v, 0.0, false) {
-                self.select(Sel::Item(r));
-            }
+            self.undo.tag = ed.step.filter(|_| ed.history == wsel::EditHistory::New);
+            self.apply_world_edit(&ed);
+            self.undo.tag = None;
         }
         // after a clone the original is still the world's selection for a frame or two
         if primary != self.last_world_sel && !cloned {
@@ -1041,6 +1083,103 @@ impl ProjectWindow {
             }
             self.structure_changed = false;
         }
+    }
+
+    /// A finished edit of the world view becomes a project step (`OnWorldSelectionModified`).
+    fn apply_world_edit(&mut self, ed: &wsel::TransformEdit) {
+        // edits of game ymaps add the ymap to the project (`OnWorldEntityModified`)
+        if let Some(h) = ed.item.ymap()
+            && h != 0 // Model view entities have no ymap
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.ymap_by_name_hash(h).is_none())
+        {
+            self.add_game_ymap(h);
+        }
+        // LOD lights, entity extensions and water quads have no item kind; audio and
+        // scenario files of the game join the project first (`world_items.rs`)
+        if self.apply_extra_world_edit(ed) {
+            return;
+        }
+        self.ensure_world_item_file(&ed.item);
+        let Some(p) = &mut self.project else {
+            return;
+        };
+        let Some(r) = world_to_project(p, &ed.item) else {
+            return;
+        };
+        let Some(mut v) = get_item(p, r) else {
+            return;
+        };
+        apply_transform(&mut v, &ed.after);
+        let label = format!("Move {}", kind_label(r.kind));
+        if undo::do_set(p, &mut self.undo, &label, r, v, 0.0, false) {
+            self.select(Sel::Item(r));
+        }
+    }
+
+    /// The edits the world view's undo / redo made: when the project's history has the steps it
+    /// recorded for that world step on top, they are undone / redone (popped, not added again).
+    /// Returns the edits that still have to be applied.
+    fn pop_world_history(&mut self, edits: Vec<wsel::TransformEdit>) -> Vec<wsel::TransformEdit> {
+        let mut keep = Vec::new();
+        let mut handled: Vec<(u64, bool)> = Vec::new();
+        for ed in edits {
+            let (Some(k), true) = (ed.step, ed.history != wsel::EditHistory::New) else {
+                keep.push(ed);
+                continue;
+            };
+            let redo = ed.history == wsel::EditHistory::Redo;
+            if handled.contains(&(k, redo)) {
+                continue;
+            }
+            if self.replay_world_step(k, redo) {
+                handled.push((k, redo));
+            } else {
+                keep.push(ed);
+            }
+        }
+        keep
+    }
+
+    /// Undo / redo the project steps tagged `key` that are on top of the history. False when the
+    /// top step is not one of them.
+    pub(super) fn replay_world_step(&mut self, key: u64, redo: bool) -> bool {
+        let Some(p) = &mut self.project else {
+            return false;
+        };
+        let mut last: Option<Sel> = None;
+        loop {
+            let tag = if redo {
+                self.undo.redo_tag()
+            } else {
+                self.undo.undo_tag()
+            };
+            if tag != Some(key) {
+                break;
+            }
+            let r = if redo {
+                self.undo.redo(p)
+            } else {
+                self.undo.undo(p)
+            };
+            let Some(r) = r else { break };
+            last = Some(match (r.select, r.file) {
+                (Some(i), _) if get_item(p, i).is_some() => Sel::Item(i),
+                (_, Some(f)) => Sel::File(f),
+                _ => self.sel,
+            });
+        }
+        let Some(sel) = last else {
+            return false;
+        };
+        self.structure_changed = true;
+        self.select(sel);
+        // the world view drove this change: do not send it back
+        self.last_proj_sel = self.sel;
+        self.status = if redo { "Redo" } else { "Undo" }.into();
+        true
     }
 
     /// Add a game ymap (by name hash) to the project (`AddYmapToProject`).
@@ -1894,6 +2033,7 @@ impl ProjectWindow {
                             }],
                             merge_key: None,
                             time: 0.0,
+                            world: None,
                         });
                     }
                     self.dirty = true;

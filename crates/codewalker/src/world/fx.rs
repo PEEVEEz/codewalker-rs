@@ -101,9 +101,21 @@ pub struct FxState {
     /// Camera position / hour / deferred state the deferred LOD lights were built for.
     deferred_key: Option<(Vec3, i32, bool)>,
     light_mode: Option<(bool, bool)>,
-    lights: Option<LightSet>,
+    lights: Option<Arc<LightSet>>,
+    /// The running light job of [`FxState::update_lights`].
+    lights_job: Option<Pending<LightsBuilt>>,
+    /// Signature of the ymaps in `ymap_files`.
+    files_sig: Option<(usize, usize)>,
     ymap_files: HashMap<u32, Arc<cw_meta::YmapFile>>,
     last_hour: f32,
+}
+
+/// Result of a light job: the light set it used, the sprites when they were rebuilt (LOD,
+/// distant) and the deferred LOD lights when they were picked again.
+struct LightsBuilt {
+    set: Arc<LightSet>,
+    sprites: Option<(Vec<LightSprite>, Vec<LightSprite>)>,
+    deferred: Option<Vec<DeferredLight>>,
 }
 
 fn batch_key(k: (u32, usize)) -> u64 {
@@ -162,6 +174,7 @@ impl FxState {
         cam: Vec3,
         hour: f32,
         known: &Arc<RwLock<HashSet<u64>>>,
+        laps: &mut super::stats::Laps,
     ) {
         // night factor: from the renderer's Environment (sun below the horizon) when present
         let night = match renderer.environment() {
@@ -184,11 +197,14 @@ impl FxState {
             self.graphics.update(ctx, renderer, cache);
         }
         self.update_water(ctx, renderer, cache, cam);
+        laps.lap("fx: water");
         let ymaps = world.loaded_ymaps();
-        self.update_lights(renderer, &ymaps, hour, cam);
+        self.update_lights(ctx, renderer, &ymaps, hour, cam);
+        laps.lap("fx: lights");
         if self.toggles.grass {
             self.update_grass(ctx, renderer, cache, &ymaps, cam, known);
         }
+        laps.lap("fx: grass");
     }
 
     fn update_water(
@@ -249,52 +265,133 @@ impl FxState {
         renderer.fx_mut().set_water_quads(&quads);
     }
 
+    /// LOD and distant lights. Collecting them from the loaded ymaps and picking the deferred
+    /// ones near the camera takes milliseconds, so it runs on a worker thread (one job at a
+    /// time) and the result is applied when it is ready; the hitches of a ymap set change are
+    /// gone, the lights follow a frame or two later.
     fn update_lights(
         &mut self,
+        ctx: &egui::Context,
         renderer: &mut Renderer,
         ymaps: &[(u32, Arc<cw_meta::YmapFile>)],
         hour: f32,
         cam: Vec3,
     ) {
+        if let Some(job) = &mut self.lights_job
+            && let Some(r) = job.poll()
+        {
+            self.lights_job = None;
+            match r {
+                Ok(out) => self.apply_lights(renderer, out),
+                Err(e) => {
+                    log::warn!("LOD lights: {e}");
+                    self.lights_sig = None;
+                }
+            }
+        }
         let sig = (
             ymaps.len(),
             ymaps.iter().map(|(h, _)| *h as usize).sum::<usize>(),
         );
+        if self.files_sig != Some(sig) {
+            self.files_sig = Some(sig);
+            self.ymap_files = ymaps.iter().cloned().collect();
+        }
         // LOD lights go to the deferred light pass when "Deferred shading" is on (CodeWalker),
         // otherwise they are drawn as glow sprites if the fallback is enabled
         let deferred_on =
             renderer.environment().is_some_and(|e| e.deferred) && self.toggles.lod_lights;
+        if !deferred_on && self.counts.deferred_lod_lights != 0 {
+            self.counts.deferred_lod_lights = 0;
+            renderer.set_deferred_lights(Vec::new());
+        }
+        if self.lights_job.is_some() {
+            return;
+        }
         let mode = (deferred_on, self.toggles.lod_light_time_flags);
         let hour_changed = (hour - self.last_hour).abs() > 0.25;
         let set_changed = self.lights_sig != Some(sig);
         let mode_changed = self.light_mode != Some(mode);
-        if set_changed {
-            self.ymap_files = ymaps.iter().cloned().collect();
-            self.lights = Some(lodlights::collect_lights(ymaps));
+        let sprites = set_changed || hour_changed || mode_changed;
+        // deferred LOD lights: the nearest ones, rebuilt when the camera moved or the hour changed
+        let hbucket = (hour * 4.0) as i32;
+        let deferred = deferred_on
+            && (sprites
+                || self
+                    .deferred_key
+                    .is_none_or(|(p, h, _)| p.distance(cam) > 40.0 || h != hbucket));
+        if !sprites && !deferred {
+            return;
         }
-        let Some(set) = &self.lights else { return };
-        if set_changed || hour_changed || mode_changed {
-            self.lights_sig = Some(sig);
-            self.last_hour = hour;
-            self.light_mode = Some(mode);
-            let time_flags = self.toggles.lod_light_time_flags;
-            let lod: Vec<LightSprite> = if deferred_on {
-                Vec::new()
-            } else {
-                set.lod_lights
-                    .iter()
-                    .filter(|l| !time_flags || l.is_on_at(hour))
-                    .map(|l| {
-                        LightSprite::new(l.position.to_array(), l.colour, l.intensity, 0.6, false)
-                    })
-                    .collect()
+        let old = self.lights.clone();
+        if !set_changed && old.is_none() {
+            return;
+        }
+        let new_ymaps = set_changed.then(|| ymaps.to_vec());
+        self.lights_sig = Some(sig);
+        self.last_hour = hour;
+        self.light_mode = Some(mode);
+        if deferred {
+            self.deferred_key = Some((cam, hbucket, true));
+        }
+        let t = self.toggles.clone();
+        self.lights_job = Some(Pending::spawn_thread(ctx, "LOD lights", move || {
+            let set = match (new_ymaps, old) {
+                (Some(y), _) => Arc::new(lodlights::collect_lights(&y)),
+                (None, Some(s)) => s,
+                (None, None) => return Err("no light set".into()),
             };
-            // distant lights: position and packed colour, the size comes from the intensity
-            let distant: Vec<LightSprite> = set
-                .distant_lights
-                .iter()
-                .map(|l| LightSprite::new(l.position.to_array(), l.colour, l.intensity, 1.6, true))
-                .collect();
+            let sprites = sprites.then(|| {
+                let time_flags = t.lod_light_time_flags;
+                let lod: Vec<LightSprite> = if deferred_on {
+                    Vec::new()
+                } else {
+                    set.lod_lights
+                        .iter()
+                        .filter(|l| !time_flags || l.is_on_at(hour))
+                        .map(|l| {
+                            LightSprite::new(
+                                l.position.to_array(),
+                                l.colour,
+                                l.intensity,
+                                0.6,
+                                false,
+                            )
+                        })
+                        .collect()
+                };
+                // distant lights: position and packed colour, the size comes from the intensity
+                let distant: Vec<LightSprite> = set
+                    .distant_lights
+                    .iter()
+                    .map(|l| {
+                        LightSprite::new(l.position.to_array(), l.colour, l.intensity, 1.6, true)
+                    })
+                    .collect();
+                (lod, distant)
+            });
+            let deferred = deferred.then(|| {
+                deferred_lod_lights(
+                    &set,
+                    cam,
+                    hour,
+                    t.lod_light_time_flags,
+                    t.lod_light_range,
+                    t.lod_light_max,
+                )
+            });
+            Ok(LightsBuilt {
+                set,
+                sprites,
+                deferred,
+            })
+        }));
+    }
+
+    /// Hand the lights of a finished [`FxState::update_lights`] job to the renderer.
+    fn apply_lights(&mut self, renderer: &mut Renderer, out: LightsBuilt) {
+        let set = out.set;
+        if let Some((lod, distant)) = out.sprites {
             if self.counts.lod_lights != lod.len() || self.counts.distant_lights != distant.len() {
                 log::info!(
                     "lights: {} LOD sprites ({} lod light ymaps, {} lights), {} distant ({} ymaps)",
@@ -310,31 +407,18 @@ impl FxState {
             let fx = renderer.fx_mut();
             fx.set_lod_lights(&lod);
             fx.set_distant_lights(&distant);
-            self.deferred_key = None;
         }
-        // deferred LOD lights: the nearest ones, rebuilt when the camera moved or the hour changed
-        if deferred_on {
-            let hbucket = (hour * 4.0) as i32;
-            let moved = self
-                .deferred_key
-                .is_none_or(|(p, h, _)| p.distance(cam) > 40.0 || h != hbucket);
-            if moved {
-                self.deferred_key = Some((cam, hbucket, true));
-                let lights = deferred_lod_lights(
-                    set,
-                    cam,
-                    hour,
-                    self.toggles.lod_light_time_flags,
-                    self.toggles.lod_light_range,
-                    self.toggles.lod_light_max,
-                );
-                self.counts.deferred_lod_lights = lights.len();
-                renderer.set_deferred_lights(lights);
-            }
-        } else if self.counts.deferred_lod_lights != 0 {
-            self.counts.deferred_lod_lights = 0;
-            renderer.set_deferred_lights(Vec::new());
+        if let Some(lights) = out.deferred {
+            self.counts.deferred_lod_lights = lights.len();
+            renderer.set_deferred_lights(lights);
         }
+        self.lights = Some(set);
+    }
+
+    /// Whether a light job is running (the benchmark waits for it before a photo).
+    #[cfg(test)]
+    pub fn lights_busy(&self) -> bool {
+        self.lights_job.is_some()
     }
 
     fn update_grass(

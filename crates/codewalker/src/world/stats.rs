@@ -320,7 +320,13 @@ fn profile_ui(ui: &mut egui::Ui, prof: &FrameProfile) {
                 for (n, v) in &prof.render_cpu {
                     time_row(ui, prof, n, &format!("render {n}"), *v);
                 }
-                let total: f32 = prof.render_cpu.iter().map(|x| x.1).sum();
+                // the indented sections ran on worker threads inside "record + finish"
+                let total: f32 = prof
+                    .render_cpu
+                    .iter()
+                    .filter(|x| !x.0.starts_with(' '))
+                    .map(|x| x.1)
+                    .sum();
                 time_row(ui, prof, "total", "render total", total);
             });
     });

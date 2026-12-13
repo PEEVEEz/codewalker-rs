@@ -58,8 +58,8 @@ pub use renderer::reload::{ReloadReport, shader_source_dir};
 pub use renderer::render_modes::{TEXTURE_SAMPLERS, texture_sampler_supported};
 pub use renderer::shadows::Cascade as ShadowCascade;
 pub use renderer::{
-    FrameStats, ModelInfo, RenderTarget, Renderer, Shading, ViewOptions, generate_normals,
-    optional_features,
+    FrameStats, ModelInfo, PreparedModel, RenderTarget, Renderer, Shading, Uploader, ViewOptions,
+    generate_normals, optional_features,
 };
 pub use scene::{Instance, LineVertex, ModelId, Scene, WidgetOverlay, WidgetVertex};
 pub use viewport::{InputSettings, KeyState, MoveKeys, Viewport3d, ViewportOutput};

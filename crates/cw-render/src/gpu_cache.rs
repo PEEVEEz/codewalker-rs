@@ -46,6 +46,9 @@ pub struct TexCache<V> {
     evicted_bytes: u64,
     /// Keys evicted since the last [`TexCache::take_evicted`] (capped).
     evicted_keys: Vec<u64>,
+    /// Textures [`TexCache::trim`] evicted, until [`TexCache::take_retired`] (the renderer
+    /// frees them on a background thread).
+    retired: Vec<Arc<V>>,
 }
 
 /// Evicted keys remembered for [`TexCache::take_evicted`].
@@ -60,6 +63,7 @@ impl<V> Default for TexCache<V> {
             evicted: 0,
             evicted_bytes: 0,
             evicted_keys: Vec::new(),
+            retired: Vec::new(),
         }
     }
 }
@@ -187,9 +191,16 @@ impl<V> TexCache<V> {
                 if self.evicted_keys.len() < MAX_EVICTED_KEYS {
                     self.evicted_keys.push(k.0);
                 }
+                self.retired.push(e.tex);
             }
         }
         freed
+    }
+
+    /// The textures [`TexCache::trim`] evicted since the last call (to be dropped by the
+    /// caller, which can do it on another thread).
+    pub fn take_retired(&mut self) -> Vec<Arc<V>> {
+        std::mem::take(&mut self.retired)
     }
 
     /// Drop every idle texture (low memory), returns the bytes freed.

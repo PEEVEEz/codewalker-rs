@@ -478,6 +478,23 @@ pub struct TransformEdit {
     /// True on the last event of a drag (mouse released) and for panel edits: the project window
     /// should create its undo step now.
     pub finished: bool,
+    /// The world undo step the edit belongs to ([`WorldUndoStep::key`]): set on the finished edits
+    /// of a drag and on the edits an undo / redo of the world view makes.
+    pub step: Option<u64>,
+    /// The edit comes from the world view's own undo or redo (the project pops / replays the
+    /// step it recorded for it instead of recording a new one).
+    pub history: EditHistory,
+}
+
+/// Where a [`TransformEdit`] comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditHistory {
+    /// A widget drag or a panel edit.
+    New,
+    /// The world view undid a step.
+    Undo,
+    /// The world view redid a step.
+    Redo,
 }
 
 // ------------------------------------------------------------------------- picking math
@@ -1868,15 +1885,20 @@ pub fn describe(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
         ItemRef::NavPoint { cell, index } => {
             let (_, f) = d.frame.ynvs.iter().find(|(c, _)| c == cell)?;
             let p = f.points.get(*index)?;
+            let pos = d.edits.get(item).map_or(p.position, |t| t.position);
             Some(SelectedItem {
                 item: item.clone(),
                 name: format!("Nav point {index}"),
                 transform: Transform {
-                    position: p.position,
+                    position: pos,
                     rotation: Quat::IDENTITY,
                     scale: Vec3::ONE,
                 },
-                caps: Caps::default(),
+                caps: Caps {
+                    translate: true,
+                    rotate: false,
+                    scale: false,
+                },
                 local_box: None,
                 outline: vec![],
                 sphere: (p.position, 1.0),
@@ -2483,6 +2505,25 @@ fn describe_water(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
 
 // ------------------------------------------------------------------------- state
 
+/// What the overlays draw instead of the file data while items are being dragged (and for a few
+/// frames after: the project needs one frame to publish the moved data). CodeWalker moves the
+/// objects themselves, so everything drawn from them (scenario links, chain edges, ...) follows
+/// the mouse; here the overlays read the dragged positions from this table.
+static LIVE_DRAG: parking_lot::RwLock<Option<Arc<HashMap<ItemRef, Transform>>>> =
+    parking_lot::RwLock::new(None);
+
+/// Frames the live positions are kept after the drag ended.
+const LIVE_HOLD_FRAMES: u8 = 4;
+
+/// The positions of the items being dragged right now (empty when nothing is).
+pub fn live_drag_edits() -> Arc<HashMap<ItemRef, Transform>> {
+    LIVE_DRAG.read().clone().unwrap_or_default()
+}
+
+fn publish_live_drag(m: Option<HashMap<ItemRef, Transform>>) {
+    *LIVE_DRAG.write() = m.map(Arc::new);
+}
+
 struct DragState {
     start: Vec<(ItemRef, Transform)>,
     pivot: Transform,
@@ -2509,12 +2550,28 @@ const CLONE_WAIT_FRAMES: u32 = 240;
 /// of the dragged items before and after.
 #[derive(Clone, Debug)]
 pub struct WorldUndoStep {
+    /// Number of the step (unique in the view), see [`WorldUndoStep::key`].
+    pub id: u64,
     /// Label shown in the toolbar's undo list ("name: Position", "3 items: Rotation").
     pub label: String,
     /// (item, before, after).
     pub items: Vec<(ItemRef, Transform, Transform)>,
     /// The step is a clone: the id the project knows its copies by, and their references.
     pub clone: Option<(u64, Vec<ItemRef>)>,
+}
+
+/// Set in the key of a clone step (its number comes from the project, not from the view).
+pub const CLONE_STEP_BIT: u64 = 1 << 63;
+
+impl WorldUndoStep {
+    /// The number the project tags its own undo step with, so both histories can follow each
+    /// other.
+    pub fn key(&self) -> u64 {
+        match &self.clone {
+            Some((id, _)) => id | CLONE_STEP_BIT,
+            None => self.id,
+        }
+    }
 }
 
 pub struct SelectionState {
@@ -2537,6 +2594,9 @@ pub struct SelectionState {
     /// widget drag, independent of the project window.
     undo: Vec<WorldUndoStep>,
     redo: Vec<WorldUndoStep>,
+    next_step: u64,
+    /// Frames the live drag positions stay published after a drag.
+    live_hold: u8,
     tri_cache: TriCache,
     focus: Option<Aabb>,
     last_ray: Option<Ray>,
@@ -2572,6 +2632,8 @@ impl Default for SelectionState {
             drag: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            next_step: 1,
+            live_hold: 0,
             tri_cache: TriCache::default(),
             focus: None,
             last_ray: None,
@@ -2785,6 +2847,8 @@ impl SelectionState {
             before,
             after: t,
             finished,
+            step: None,
+            history: EditHistory::New,
         });
         self.sync_widget();
     }
@@ -2815,20 +2879,14 @@ impl SelectionState {
                 self.clone_ops.push(CloneOp::Redo(*id));
             } else {
                 self.clone_ops.push(CloneOp::Undo(*id));
-                for r in refs {
-                    self.edits.remove(r);
-                }
-                self.sel.items.retain(|i| !refs.contains(&i.item));
+                self.forget_items(refs);
             }
         }
+        let key = step.key();
         for (item, before, after) in &step.items {
             let t = if redo { *after } else { *before };
             let prev = if redo { *before } else { *after };
-            if let Some(si) = self.sel.items.iter_mut().find(|i| &i.item == item) {
-                si.sphere.0 += t.position - si.transform.position;
-                si.transform = t;
-            }
-            self.edits.insert(item.clone(), t);
+            self.show_transform(item, t);
             // the project window applies finished edits like a widget drag
             self.pending.push(TransformEdit {
                 item: item.clone(),
@@ -2836,7 +2894,65 @@ impl SelectionState {
                 before: prev,
                 after: t,
                 finished: true,
+                step: Some(key),
+                history: if redo {
+                    EditHistory::Redo
+                } else {
+                    EditHistory::Undo
+                },
             });
+        }
+        if redo {
+            self.undo.push(step);
+        } else {
+            self.redo.push(step);
+        }
+        self.sync_widget();
+        true
+    }
+
+    /// The copies of a clone are gone: drop them from the selection and the edits.
+    fn forget_items(&mut self, refs: &[ItemRef]) {
+        for r in refs {
+            self.edits.remove(r);
+        }
+        self.sel.items.retain(|i| !refs.contains(&i.item));
+    }
+
+    /// Show `item` at `t` (selection, widget sphere and edits) without telling the project.
+    fn show_transform(&mut self, item: &ItemRef, t: Transform) {
+        if let Some(si) = self.sel.items.iter_mut().find(|i| &i.item == item) {
+            si.sphere.0 += t.position - si.transform.position;
+            si.transform = t;
+        }
+        self.edits.insert(item.clone(), t);
+    }
+
+    /// The project window undid (`redo == false`) or redid the project step tagged `key` itself
+    /// (its own Ctrl + Z): the world view's step of the same number follows, without sending
+    /// edits back (the project has applied them already). Returns true when a step moved.
+    pub fn follow_project_history(&mut self, key: u64, redo: bool) -> bool {
+        if self.drag.is_some() {
+            return false;
+        }
+        let top = if redo { &self.redo } else { &self.undo };
+        if top.last().is_none_or(|s| s.key() != key) {
+            return false;
+        }
+        let Some(step) = (if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        }) else {
+            return false;
+        };
+        if let Some((_, refs)) = &step.clone
+            && !redo
+        {
+            self.forget_items(refs);
+        }
+        for (item, before, after) in &step.items {
+            self.show_transform(item, if redo { *after } else { *before });
         }
         if redo {
             self.undo.push(step);
@@ -3042,7 +3158,27 @@ impl SelectionState {
             }
         }
 
+        self.publish_live();
         self.draw_state(fi, scene);
+    }
+
+    /// Hand the positions of the dragged items to the overlays.
+    fn publish_live(&mut self) {
+        match &self.drag {
+            Some(d) if !d.clone_pending => {
+                let m: HashMap<ItemRef, Transform> = d.last.iter().cloned().collect();
+                publish_live_drag(Some(m));
+                self.live_hold = LIVE_HOLD_FRAMES;
+            }
+            _ if self.live_hold > 0 => {
+                // the drag ended: keep the last positions until the project has published them
+                self.live_hold -= 1;
+                if self.live_hold == 0 {
+                    publish_live_drag(None);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn click(&mut self, hit: Option<Hit>, fi: &FrameInput) {
@@ -3101,6 +3237,16 @@ impl SelectionState {
             self.clone_message = Some("You cannot clone multiple path nodes at once".into());
             return false;
         }
+        // `CanCopyPaste` is true for navmesh polys and points, but `NewNavPoly` / `NewNavPoint` are
+        // TODO stubs that return null: `SelectObject(null)` deselects
+        if refs
+            .iter()
+            .all(|r| matches!(r, ItemRef::NavPoly { .. } | ItemRef::NavPoint { .. }))
+        {
+            self.clone_message = Some("Clone: navmesh items cannot be copied".into());
+            self.clear();
+            return false;
+        }
         let items: Vec<ItemRef> = refs.into_iter().filter(can_clone).collect();
         self.begin_drag();
         if items.is_empty() {
@@ -3138,6 +3284,8 @@ impl SelectionState {
     /// Give up a clone: the drag ends, nothing moves.
     pub fn clone_failed(&mut self, message: &str) {
         self.clone_message = Some(message.to_string());
+        // `ProjectForm.NewObject` returned null: `SelectObject(null)` deselects
+        self.clear();
         if self.clone_pending() {
             self.drag = None;
             self.widget.set_dragging(false);
@@ -3149,7 +3297,10 @@ impl SelectionState {
     /// step ("Clone") that removes them again.
     pub fn clone_created(&mut self, id: u64, label: &str, items: Vec<ItemRef>) {
         self.redo.clear();
+        let step = self.next_step;
+        self.next_step += 1;
         self.undo.push(WorldUndoStep {
+            id: step,
             label: label.to_string(),
             items: Vec::new(),
             clone: Some((id, items.clone())),
@@ -3196,6 +3347,7 @@ impl SelectionState {
             return;
         }
         if let Some(d) = self.drag.take() {
+            let mut step = None;
             // `MarkUndoEnd`: one undo step per drag that changed something
             let changed: Vec<(ItemRef, Transform, Transform)> = d
                 .last
@@ -3224,7 +3376,11 @@ impl SelectionState {
                     format!("{name}: {what}")
                 };
                 self.redo.clear();
+                let id = self.next_step;
+                self.next_step += 1;
+                step = Some(id);
                 self.undo.push(WorldUndoStep {
+                    id,
                     label,
                     items: changed,
                     clone: None,
@@ -3240,6 +3396,8 @@ impl SelectionState {
                         before: *b,
                         after: t,
                         finished: true,
+                        step,
+                        history: EditHistory::New,
                     });
                 }
             }
@@ -3287,6 +3445,8 @@ impl SelectionState {
                 before: *st,
                 after: t,
                 finished: false,
+                step: None,
+                history: EditHistory::New,
             });
         }
         // keep only the latest unfinished edit per item to avoid flooding the queue
@@ -3373,6 +3533,7 @@ pub fn can_clone(r: &ItemRef) -> bool {
             | ItemRef::BoxOccluder { .. }
             | ItemRef::LodLight { .. }
             | ItemRef::PathNode { .. }
+            | ItemRef::TrainNode { .. }
             | ItemRef::ScenarioPoint { .. }
             | ItemRef::ScenarioEntityPoint { .. }
             | ItemRef::ScenarioNode { .. }
@@ -3650,6 +3811,69 @@ mod tests {
     }
 
     #[test]
+    fn world_undo_edits_carry_the_step_and_the_project_can_make_the_world_follow() {
+        let mut s = SelectionState::default();
+        s.sel.items = vec![entity_item(0, 1.0)];
+        s.sync_widget();
+        s.widget.mode = WidgetMode::Position;
+        s.begin_drag();
+        s.apply_change(WidgetChange::Position {
+            new: Vec3::new(4.0, 0.0, 0.0),
+            old: Vec3::ZERO,
+        });
+        s.end_drag();
+        let key = s.undo[0].key();
+        let edits = s.take_edits();
+        // the finished edit of the drag names its step, the live ones do not
+        assert!(
+            edits
+                .iter()
+                .filter(|e| !e.finished)
+                .all(|e| e.step.is_none())
+        );
+        let fin = edits.iter().find(|e| e.finished).unwrap();
+        assert_eq!((fin.step, fin.history), (Some(key), EditHistory::New));
+
+        // the world view's undo / redo say which step they replay
+        assert!(s.undo_redo(false));
+        let e = s.take_edits();
+        assert_eq!(
+            (e[0].step, e[0].history, e[0].after.position.x),
+            (Some(key), EditHistory::Undo, 1.0)
+        );
+        assert!(s.undo_redo(true));
+        let e = s.take_edits();
+        assert_eq!((e[0].step, e[0].history), (Some(key), EditHistory::Redo));
+
+        // the project undid / redid the step itself: the view follows and sends nothing back
+        assert!(!s.follow_project_history(key + 1, false));
+        assert!(s.follow_project_history(key, false));
+        assert!(s.take_edits().is_empty());
+        assert_eq!(s.sel.items[0].transform.position.x, 1.0);
+        assert!(s.undo_labels().is_empty());
+        assert_eq!(s.redo_labels().len(), 1);
+        assert!(!s.follow_project_history(key, false));
+        assert!(s.follow_project_history(key, true));
+        assert_eq!(s.sel.items[0].transform.position.x, 4.0);
+        assert_eq!(s.undo_labels().len(), 1);
+    }
+
+    #[test]
+    fn the_project_undoing_a_clone_removes_the_copies_from_the_view() {
+        let mut s = SelectionState::default();
+        let copy = entity_item(1, 1.0);
+        s.sel.items = vec![copy.clone()];
+        s.clone_created(7, "Clone Entity", vec![copy.item.clone()]);
+        let key = 7 | CLONE_STEP_BIT;
+        assert_eq!(s.undo[0].key(), key);
+        assert!(s.follow_project_history(key, false));
+        assert!(s.sel.is_empty());
+        assert!(s.take_clone_ops().is_empty(), "the project did it itself");
+        assert!(s.follow_project_history(key, true));
+        assert_eq!(s.undo_labels(), vec!["Clone Entity".to_string()]);
+    }
+
+    #[test]
     fn cloning_refuses_several_path_nodes_and_plain_drags_unclonable_items() {
         let mut s = SelectionState::default();
         let node = |i: usize| {
@@ -3665,6 +3889,15 @@ mod tests {
             s.take_clone_message().as_deref(),
             Some("You cannot clone multiple path nodes at once")
         );
+        // navmesh items: CodeWalker's NewNavPoly / NewNavPoint return null, which deselects
+        let mut nav = entity_item(0, 0.0);
+        nav.item = ItemRef::NavPoint {
+            cell: (1, 1),
+            index: 0,
+        };
+        s.sel.items = vec![nav];
+        assert!(!s.begin_clone());
+        assert!(s.sel.is_empty() && s.drag.is_none() && s.take_clone_request().is_none());
         // a collision triangle cannot be copied: a normal drag starts
         let mut it = entity_item(0, 0.0);
         it.item = ItemRef::CollisionTri { bounds: 1, tri: 0 };
@@ -3678,7 +3911,7 @@ mod tests {
         s.sel.items = vec![node(3)];
         assert!(s.begin_clone());
         assert!(s.clone_pending());
-        assert!(!can_clone(&ItemRef::TrainNode { track: 0, node: 0 }));
+        assert!(can_clone(&ItemRef::TrainNode { track: 0, node: 0 }));
         assert!(can_clone(&ItemRef::ScenarioEntityPoint {
             region: 1,
             entity: 0,

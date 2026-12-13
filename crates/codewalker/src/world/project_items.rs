@@ -84,6 +84,56 @@ pub fn audio_file_hash(file_name: &str) -> u32 {
     joaat_lower(n.trim_end_matches(".rel"))
 }
 
+static GAME_TRAINS: Mutex<Option<Arc<cw_world::trains::Trains>>> = Mutex::new(None);
+
+/// The overlays hand over the game's train tracks once they are loaded, so the project can copy
+/// a track into itself when one of its nodes is moved or cloned in the world.
+pub fn set_game_trains(t: Arc<cw_world::trains::Trains>) {
+    let mut g = GAME_TRAINS.lock();
+    if !g.as_ref().is_some_and(|x| Arc::ptr_eq(x, &t)) {
+        *g = Some(t);
+    }
+}
+
+/// The game's train tracks (as the world view numbers them).
+pub fn game_trains() -> Option<Arc<cw_world::trains::Trains>> {
+    GAME_TRAINS.lock().clone()
+}
+
+/// A navmesh with its grid cell.
+type CellNav = ((i32, i32), Arc<cw_formats::YnvFile>);
+
+static GAME_YNVS: Mutex<Vec<CellNav>> = Mutex::new(Vec::new());
+
+/// The overlays hand over the navmeshes near the camera, so the project can copy one into itself
+/// when one of its points is moved in the world.
+pub fn set_game_ynvs(v: &[CellNav]) {
+    let mut g = GAME_YNVS.lock();
+    if v.is_empty() {
+        return; // keep the last ones: the camera may just have left the cells
+    }
+    g.clear();
+    g.extend_from_slice(v);
+}
+
+/// A game navmesh by its grid cell, if it was near the camera lately.
+pub fn game_ynv(cell: (i32, i32)) -> Option<Arc<cw_formats::YnvFile>> {
+    GAME_YNVS
+        .lock()
+        .iter()
+        .find(|(c, _)| *c == cell)
+        .map(|(_, f)| f.clone())
+}
+
+/// File name of a train track node file (`trains1.dat`).
+pub fn train_file_name(game_path: &str) -> String {
+    game_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(game_path)
+        .to_ascii_lowercase()
+}
+
 static MANIFEST: Mutex<Option<Arc<Vec<ScenarioRegionDef>>>> = Mutex::new(None);
 
 /// The scenario region list of `sp_manifest.ymt` (read once).
