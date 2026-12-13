@@ -1,0 +1,23 @@
+[package]
+name = "cw-world"
+description = "Game file cache and world model: DLC loading, archetypes, map streaming"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+cw-rpf.workspace = true
+cw-resource.workspace = true
+cw-meta.workspace = true
+cw-formats.workspace = true
+glam.workspace = true
+log.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+crossbeam-channel = "0.5"
+indexmap = "2"
+roxmltree = "0.21"
+
+[dev-dependencies]
+cw-crypto.workspace = true

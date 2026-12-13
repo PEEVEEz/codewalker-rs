@@ -1,0 +1,16 @@
+[package]
+name = "cw-crypto"
+description = "GTA V archive cryptography: AES, NG (TFIT) and key extraction from the game executable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+log.workspace = true
+aes = "0.8"
+sha1 = "0.10"
+base64 = "0.22"
+flate2.workspace = true

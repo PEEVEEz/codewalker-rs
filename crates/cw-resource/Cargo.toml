@@ -1,0 +1,21 @@
+[package]
+name = "cw-resource"
+description = "RSC7 resource parsing: textures, drawables, fragments, bounds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+log.workspace = true
+texture2ddecoder = "0.1.2"
+half = "2"
+flate2.workspace = true
+roxmltree = "0.21.2"
+
+[dev-dependencies]
+cw-rpf.workspace = true
+cw-crypto.workspace = true

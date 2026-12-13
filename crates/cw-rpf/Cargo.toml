@@ -1,0 +1,15 @@
+[package]
+name = "cw-rpf"
+description = "RPF7 archive reading, extraction and game folder scanning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cw-core.workspace = true
+cw-crypto.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+log.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
