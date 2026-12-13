@@ -7,6 +7,9 @@ struct WaterGlobals {
     fog: vec4<f32>,     // xy: base location, zw: inverse size
     ripple: vec4<f32>,  // x RippleSpeed, y RippleScale, z RippleBumpiness, w SpecularIntensity
     flags: vec4<f32>,   // x: bump textures ready, y: fog texture ready
+    // render mode: x 0 = regular shading, else 1 + kind (0 single texture, 1 tangents,
+    // 2 vertex colour, 3 texture coordinates)
+    mode: vec4<f32>,
     amb: vec4<f32>,     // rgb light ambient (linear), w: 1 when set
     colour: vec4<f32>,  // rgb default colour (display space), w default alpha
 }
@@ -20,12 +23,14 @@ struct WaterGlobals {
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) value: f32,   // vertex colour a / 255 (Colour0.r)
+    @location(2) uv: vec2<f32>,
 }
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) value: f32,
+    @location(2) uv: vec2<f32>,
 }
 
 @vertex
@@ -34,6 +39,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.clip = g.view_proj * vec4<f32>(in.pos, 1.0);
     out.world_pos = in.pos;
     out.value = in.value;
+    out.uv = in.uv;
     return out;
 }
 
@@ -77,6 +83,8 @@ fn ripple_normal(world: vec3<f32>, v2w: f32) -> vec3<f32> {
 struct WaterSurface {
     c: vec4<f32>,
     norm: vec3<f32>,
+    // a render mode: no specular (WaterPS `if (RenderMode == 0)`)
+    mode: bool,
 }
 
 fn water_surface(in: VsOut) -> WaterSurface {
@@ -94,6 +102,17 @@ fn water_surface(in: VsOut) -> WaterSurface {
     if (wg.flags.x > 0.5) {
         s.norm = ripple_normal(in.world_pos, in.value);
     }
+    // WaterPS render modes: tangents (the quad's tangent is (1, 0, 0)), vertex colour (the corner
+    // value as a grey), texture coordinates (a single texture keeps the colour: the quad has none)
+    let kind = i32(wg.mode.x + 0.5) - 1;
+    s.mode = kind >= 0;
+    if (kind == 1) {
+        s.c = vec4<f32>(vec3<f32>(1.0, 0.5, 0.5), s.c.a);
+    } else if (kind == 2) {
+        s.c = vec4<f32>(vec3<f32>(in.value), s.c.a);
+    } else if (kind == 3) {
+        s.c = vec4<f32>(in.uv, 0.0, s.c.a);
+    }
     return s;
 }
 
@@ -107,21 +126,34 @@ fn fs_gbuffer(in: VsOut) -> GBufferOut {
     if (g.params.x > 1.5) {
         rgb = s.norm * 0.5 + vec3<f32>(0.5);
     }
-    return gbuffer_blend(rgb, s.norm, vec4<f32>(1.0, 0.0, 0.0, 1.0), wg.ripple.w, 0.0, s.c.a);
+    // WaterPS_Deferred writes `spec.xy = sqrt(10 * SpecularIntensity)` (the specular the light
+    // pass reads); a render mode has none
+    var spec = sqrt(10.0 * wg.ripple.w);
+    if (s.mode) {
+        spec = 0.0;
+    }
+    return gbuffer_blend(rgb, s.norm, vec4<f32>(1.0, 0.0, 0.0, 1.0), spec, 0.0, s.c.a, 0.0);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s = water_surface(in);
-    let c = s.c;
+    var c = s.c;
     let norm = s.norm;
+    if (g.params.x > 1.5) {
+        // the vertex normals view
+        c = vec4<f32>(norm * 0.5 + vec3<f32>(0.5), c.a);
+    }
 
     let incident = normalize(in.world_pos - g.camera_pos.xyz);
     let refl = normalize(reflect(incident, norm));
     let light_dir = g.sun_dir.xyz;
     let specb = clamp(dot(refl, light_dir), 0.0, 1.0);
     let specp = max(exp(specb * 10.0) - 1.0, 0.0);
-    let spec = g.sun_color.rgb * (0.00006 * specp * wg.ripple.w);
+    var spec = g.sun_color.rgb * (0.00006 * specp * wg.ripple.w);
+    if (s.mode) {
+        spec = vec3<f32>(0.0);
+    }
 
     // FullLighting with no vertex colour ambient: ambient colour + light * N.L * shadow
     var lf = clamp(dot(norm, light_dir), 0.0, 1.0);
@@ -131,6 +163,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (wg.amb.w < 0.5) {
         amb = mix(g.ground.rgb, g.sky_zenith.rgb, 0.5) * g.params.w;
     }
-    let lit = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * (amb + g.sun_color.rgb * lf) + spec * shadow;
+    var lit = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * (amb + g.sun_color.rgb * lf) + spec * shadow;
+    if (g.params.x > 0.5 && g.params.x < 1.5) {
+        // unlit shading shows the colour
+        lit = c.rgb;
+    }
     return vec4<f32>(srgb_encode(lit), clamp(c.a, 0.0, 1.0));
 }

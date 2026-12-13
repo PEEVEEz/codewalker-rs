@@ -112,6 +112,8 @@ pub(crate) struct FxGlobalsRaw {
     pub time: [f32; 4],
     pub water: [f32; 4],
     pub params: [f32; 4],
+    /// Render mode of the grass (see `FxGlobals` in `fx_common.wgsl`).
+    pub mode: [f32; 4],
 }
 
 /// Key of a material variant pipeline.
@@ -121,6 +123,10 @@ pub(crate) struct VariantKey {
     pub billboard: bool,
     pub blend: bool,
     pub decal: bool,
+    /// `BasicPS` decal mode 3 (`decal_normal_only`, `mirror_decal`, `reflect_decal`: only the
+    /// G-buffer normals) or 4 (`decal_spec_only`, `spec_decal`: only the specular), 0 = other.
+    /// Only the blended G-buffer pipelines of a decal differ; forward draws them as decals.
+    pub decal_mode: u8,
     pub cull: bool,
     pub polygon_line: bool,
     /// Deferred shading: the G-buffer pipeline (`fs_gbuffer`, opaque / cutout only).
@@ -149,6 +155,11 @@ pub struct WorldFx {
     pub(crate) has_variants: bool,
     /// Some mesh is a drawable `water_*` mesh (the water geometry pipelines are needed).
     pub(crate) has_water_meshes: bool,
+    /// Some mesh is a decal of mode 3 / 4 (the G-buffer pipelines of those are needed).
+    pub(crate) has_decal_modes: bool,
+    /// The render mode of this frame for the grass and the water quads (set by the renderer):
+    /// x 0 = regular shading, else 1 + kind, y index, z texture sampler, w texture coordinates.
+    pub(crate) rm_mode: [f32; 4],
 }
 
 impl WorldFx {
@@ -229,6 +240,8 @@ impl WorldFx {
             variant_layout,
             has_variants: false,
             has_water_meshes: false,
+            has_decal_modes: false,
+            rm_mode: [0.0; 4],
         }
     }
 
@@ -258,6 +271,7 @@ impl WorldFx {
             ambient: self.options.light_ambient,
             colour: self.options.water_colour,
             opacity: self.options.water_opacity,
+            mode: self.rm_mode,
         });
         let o = &self.options;
         let g = FxGlobalsRaw {
@@ -274,6 +288,7 @@ impl WorldFx {
                 o.water_opacity,
             ],
             params: [o.light_size, o.grass_sway, 0.0, 0.0],
+            mode: self.rm_mode,
         };
         self.queue
             .write_buffer(&self.fxg_buf, 0, bytemuck::bytes_of(&g));

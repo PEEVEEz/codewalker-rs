@@ -4,6 +4,7 @@
 //! through [`overlay`] and edited ymaps replace the game's ymaps of the same name.
 
 pub mod cloning;
+mod collision_world;
 pub mod cwproj;
 pub mod editing;
 pub mod items;
@@ -224,6 +225,37 @@ fn world_to_project(p: &Project, r: &wsel::ItemRef) -> Option<ItemRef> {
                 index: *index,
             })
         }
+        W::NavPoly { cell, poly } => {
+            let e = p.files.iter().find(|e| ynv_cell(e) == Some(*cell))?;
+            Some(ItemRef {
+                file: e.id,
+                kind: ItemKind::YnvPoly,
+                index: *poly,
+            })
+        }
+        W::NavPortal { cell, index } => {
+            let e = p.files.iter().find(|e| ynv_cell(e) == Some(*cell))?;
+            Some(ItemRef {
+                file: e.id,
+                kind: ItemKind::YnvPortal,
+                index: *index,
+            })
+        }
+        W::CollisionPoly { ybn, child, poly } => Some(ItemRef {
+            file: collision_world::ybn_entry(p, *ybn)?.id,
+            kind: ItemKind::BoundPoly { bounds: *child },
+            index: *poly,
+        }),
+        W::CollisionVertex { ybn, child, vertex } => Some(ItemRef {
+            file: collision_world::ybn_entry(p, *ybn)?.id,
+            kind: ItemKind::BoundVertex { bounds: *child },
+            index: *vertex,
+        }),
+        W::CollisionBounds { ybn, child } => Some(ItemRef {
+            file: collision_world::ybn_entry(p, *ybn)?.id,
+            kind: ItemKind::Bounds,
+            index: *child,
+        }),
         W::TrainNode { track, node } => {
             let name = game_train_file(*track)?;
             let e = p.files.iter().find(|e| {
@@ -344,6 +376,32 @@ fn project_to_world(p: &Project, r: ItemRef) -> Option<wsel::ItemRef> {
             cell: ynv_cell(e)?,
             index: r.index,
         }),
+        ItemKind::YnvPoly => Some(W::NavPoly {
+            cell: ynv_cell(e)?,
+            poly: r.index,
+        }),
+        ItemKind::YnvPortal => Some(W::NavPortal {
+            cell: ynv_cell(e)?,
+            index: r.index,
+        }),
+        ItemKind::BoundPoly { bounds } if e.kind == ProjectFileKind::Ybn => {
+            Some(W::CollisionPoly {
+                ybn: cw_core::joaat_lower(&e.stem()),
+                child: bounds,
+                poly: r.index,
+            })
+        }
+        ItemKind::BoundVertex { bounds } if e.kind == ProjectFileKind::Ybn => {
+            Some(W::CollisionVertex {
+                ybn: cw_core::joaat_lower(&e.stem()),
+                child: bounds,
+                vertex: r.index,
+            })
+        }
+        ItemKind::Bounds if e.kind == ProjectFileKind::Ybn => Some(W::CollisionBounds {
+            ybn: cw_core::joaat_lower(&e.stem()),
+            child: r.index,
+        }),
         ItemKind::TrainNode => Some(W::TrainNode {
             track: game_train_index(&e.name)?,
             node: r.index,
@@ -389,6 +447,16 @@ fn apply_transform(v: &mut ItemValue, t: &wsel::Transform) {
         ItemValue::ScenarioPoint(pt) => {
             pt.position = t.position;
             pt.direction = t.rotation.to_euler(glam::EulerRot::ZYX).0;
+        }
+        // `YnvPortal.SetPosition` moves both ends, `SetOrientation` sets the angle byte
+        ItemValue::YnvPortal(pt) => {
+            let delta = t.position - pt.position_from;
+            pt.position_from = t.position;
+            pt.position_to += delta;
+            let dir = t.rotation * Vec3::X;
+            let yaw = dir.y.atan2(dir.x);
+            let a = (yaw * 255.0 / std::f32::consts::TAU).round() as i64;
+            pt.raw.angle = a.rem_euclid(256) as u8;
         }
         other => other.set_position(t.position),
     }
@@ -1031,7 +1099,9 @@ impl ProjectWindow {
         let st = world.selection_state();
         let edits = st.take_edits();
         let primary = st.selection().primary().map(|s| s.item.clone());
-        if !self.has_project() {
+        // CodeWalker needs the project window (`ProjectForm != null`), not a project: the
+        // first edit or clone creates one (`OnWorld*Modified` -> `NewProject()`)
+        if !self.has_project() && !self.open {
             self.last_world_sel = primary;
             return;
         }
@@ -1087,6 +1157,13 @@ impl ProjectWindow {
 
     /// A finished edit of the world view becomes a project step (`OnWorldSelectionModified`).
     fn apply_world_edit(&mut self, ed: &wsel::TransformEdit) {
+        // collision, navmesh polys and interior entities have their own files
+        if self.apply_collision_world_edit(ed)
+            || self.apply_nav_poly_world_edit(ed)
+            || self.apply_interior_world_edit(ed)
+        {
+            return;
+        }
         // edits of game ymaps add the ymap to the project (`OnWorldEntityModified`)
         if let Some(h) = ed.item.ymap()
             && h != 0 // Model view entities have no ymap

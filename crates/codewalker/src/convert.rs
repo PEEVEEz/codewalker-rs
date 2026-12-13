@@ -854,9 +854,11 @@ pub fn build_material(
         }
         crate::world::materials::apply(&mut material, sh, &name, tex);
     }
-    // cable.sps (CableShader): opaque, plain grey (0.2) without a diffuse texture
+    // cable.sps (CableShader): opaque, plain grey (0.2) without a diffuse texture; CablePS has
+    // no alpha test (BasicPS' discard is commented out there)
     if name.eq_ignore_ascii_case("cable") || name.eq_ignore_ascii_case("cable.sps") {
         material.alpha_mode = AlphaMode::Opaque;
+        material.no_alpha_test = true;
         if material.diffuse.is_none() {
             material.tint = [0.2, 0.2, 0.2, 1.0];
         }

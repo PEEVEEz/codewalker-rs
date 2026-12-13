@@ -4,6 +4,7 @@ pub mod archetype;
 pub mod cache;
 pub mod clouds;
 pub mod collision;
+pub mod collision_edit;
 pub mod grass;
 pub mod gtxd;
 pub mod index;

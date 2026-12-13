@@ -247,5 +247,5 @@ fn fs_gbuffer_blend(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut
     if (s.cut) {
         discard;
     }
-    return gbuffer_blend(s.base, s.n, in.colour, 0.0, 0.0, s.alpha * mtl.tint.a * in.tint.a);
+    return gbuffer_blend(s.base, s.n, in.colour, 0.0, 0.0, s.alpha * mtl.tint.a * in.tint.a, in.selected);
 }

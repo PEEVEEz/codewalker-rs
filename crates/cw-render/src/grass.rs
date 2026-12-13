@@ -59,6 +59,10 @@ pub struct GrassRenderer {
     pipeline: wgpu::RenderPipeline,
     /// Deferred shading: the blades into the G-buffer (`fs_gbuffer`).
     pipeline_gbuffer: wgpu::RenderPipeline,
+    /// The same with the render modes' extra vertex stream (a third vertex buffer, see
+    /// `render_modes.rs`): used while a render mode shows.
+    pipeline_rm: wgpu::RenderPipeline,
+    pipeline_gbuffer_rm: wgpu::RenderPipeline,
     batches: HashMap<u64, GpuBatch>,
     visible: Vec<u64>,
     /// Instances drawn in the last frame.
@@ -97,22 +101,34 @@ impl GrassRenderer {
             write_mask: wgpu::ColorWrites::COLOR,
         })];
         let gbuffer = crate::renderer::deferred::gbuffer_coverage_targets();
-        let make = |entry: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+        // the extra stream of the render modes (`ExtraRaw` of render_modes.rs)
+        const EXTRA_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+            10 => Snorm8x4, 11 => Unorm8x4, 12 => Float16x2, 13 => Float16x2
+        ];
+        let make = |entry: &str, rm: bool, targets: &[Option<wgpu::ColorTargetState>]| {
+            let mut buffers = vec![
+                Some(mesh_vertex.clone()),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GrassInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &ATTRS,
+                }),
+            ];
+            if rm {
+                buffers.push(Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &EXTRA_ATTRS,
+                }));
+            }
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("cw grass"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(if rm { "vs_rm" } else { "vs_main" }),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        Some(mesh_vertex.clone()),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<GrassInstance>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &ATTRS,
-                        }),
-                    ],
+                    buffers: &buffers,
                 },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -137,11 +153,15 @@ impl GrassRenderer {
                 cache: None,
             })
         };
-        let pipeline = make("fs_main", &colour);
-        let pipeline_gbuffer = make("fs_gbuffer", &gbuffer);
+        let pipeline = make("fs_main", false, &colour);
+        let pipeline_gbuffer = make("fs_gbuffer", false, &gbuffer);
+        let pipeline_rm = make("fs_main", true, &colour);
+        let pipeline_gbuffer_rm = make("fs_gbuffer", true, &gbuffer);
         Self {
             pipeline,
             pipeline_gbuffer,
+            pipeline_rm,
+            pipeline_gbuffer_rm,
             batches: HashMap::new(),
             visible: Vec::new(),
             instances_drawn: 0,
@@ -196,15 +216,29 @@ impl GrassRenderer {
     pub(crate) fn swap_shaders(&mut self, fresh: &mut GrassRenderer) {
         std::mem::swap(&mut self.pipeline, &mut fresh.pipeline);
         std::mem::swap(&mut self.pipeline_gbuffer, &mut fresh.pipeline_gbuffer);
+        std::mem::swap(&mut self.pipeline_rm, &mut fresh.pipeline_rm);
+        std::mem::swap(
+            &mut self.pipeline_gbuffer_rm,
+            &mut fresh.pipeline_gbuffer_rm,
+        );
     }
 
-    pub(crate) fn pipeline(&self) -> &wgpu::RenderPipeline {
-        &self.pipeline
+    /// The forward pipeline; `rm`: the one that reads the render modes' extra stream.
+    pub(crate) fn pipeline(&self, rm: bool) -> &wgpu::RenderPipeline {
+        if rm {
+            &self.pipeline_rm
+        } else {
+            &self.pipeline
+        }
     }
 
     /// The G-buffer pipeline (deferred shading).
-    pub(crate) fn pipeline_gbuffer(&self) -> &wgpu::RenderPipeline {
-        &self.pipeline_gbuffer
+    pub(crate) fn pipeline_gbuffer(&self, rm: bool) -> &wgpu::RenderPipeline {
+        if rm {
+            &self.pipeline_gbuffer_rm
+        } else {
+            &self.pipeline_gbuffer
+        }
     }
 
     /// `(instance buffer, count, model)` of the visible batches.

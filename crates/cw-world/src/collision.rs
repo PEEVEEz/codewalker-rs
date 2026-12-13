@@ -49,10 +49,37 @@ pub struct CollisionMesh {
 /// Triangulate a bound with a material per triangle (`BoundsData::Composite` children are placed
 /// by their transforms).
 pub fn collect_collision_tris(b: &Bounds, m: Mat4, out: &mut Vec<CollisionTri>) {
+    collect_inner(b, m, 0, out, &mut None);
+}
+
+/// [`collect_collision_tris`] that also records, for every triangle, the bounds it belongs to:
+/// 0 for the root, `i + 1` for the child `i` of a composite root (the numbering of the project's
+/// `ItemKind::Bounds`). Triangles of deeper bounds count for their top level child.
+pub fn collect_collision_tris_ids(
+    b: &Bounds,
+    m: Mat4,
+    out: &mut Vec<CollisionTri>,
+    ids: &mut Vec<u16>,
+) {
+    collect_inner(b, m, 0, out, &mut Some(ids));
+}
+
+fn collect_inner(
+    b: &Bounds,
+    m: Mat4,
+    id: u16,
+    out: &mut Vec<CollisionTri>,
+    ids: &mut Option<&mut Vec<u16>>,
+) {
+    let start = out.len();
     match &b.data {
         BoundsData::Composite(c) => {
-            for ch in c.children.iter().flatten() {
-                collect_collision_tris(ch, m * ch.transform, out);
+            for (i, ch) in c.children.iter().enumerate() {
+                if let Some(ch) = ch {
+                    // only the children of the root are addressable
+                    let cid = if id == 0 { (i + 1) as u16 } else { id };
+                    collect_inner(ch, m * ch.transform, cid, out, ids);
+                }
             }
         }
         BoundsData::Geometry(_) | BoundsData::Bvh(_) => {
@@ -103,6 +130,12 @@ pub fn collect_collision_tris(b: &Bounds, m: Mat4, out: &mut Vec<CollisionTri>) 
                 });
             }
         }
+    }
+    // the composite recursion already recorded its children
+    if let Some(ids) = ids
+        && !matches!(b.data, BoundsData::Composite(_))
+    {
+        ids.extend(std::iter::repeat_n(id, out.len() - start));
     }
 }
 

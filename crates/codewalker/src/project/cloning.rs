@@ -17,6 +17,7 @@
 //! as such here).
 
 use cw_formats::ynd::NodeLink;
+use cw_world::collision_edit as ce;
 
 use super::items::{self, ItemKind, ItemRef, ItemValue, get_item, insert_item};
 use super::model::{FileData, FileId, Project};
@@ -248,9 +249,9 @@ impl ProjectWindow {
 
     /// Copy the world items into the project (`ProjectForm.NewObject(sel, copyPosition: true)`).
     pub(super) fn clone_world_items(&mut self, items: &[W]) -> Result<CloneDone, String> {
-        if self.project.is_none() {
-            return Err("Clone: there is no project".into());
-        }
+        // CodeWalker needs the project window only: `NewObject` makes the project when there is
+        // none (`OnWorld*Modified` -> `NewProject()`)
+        self.ensure_project();
         let mut changes: Vec<Change> = Vec::new();
         let mut refs: Vec<W> = Vec::new();
         let mut select: Option<ItemRef> = None;
@@ -332,6 +333,8 @@ fn describe(w: &W) -> String {
         W::ScenarioPoint { .. } | W::ScenarioEntityPoint { .. } => "ScenarioPoint",
         W::ScenarioNode { .. } => "ScenarioNode",
         W::Audio { .. } => "AudioItem",
+        W::CollisionPoly { .. } => "BoundPoly",
+        W::CollisionBounds { .. } => "Bounds",
         _ => "item",
     }
     .to_string()
@@ -376,6 +379,46 @@ fn clone_one(p: &mut Project, w: &W) -> Option<(Vec<Change>, W, Option<ItemRef>)
                 },
                 None,
             ))
+        }
+        // `NewCollisionPoly(type, copy)`: a new polygon with three new vertices in the geometry
+        // of the original
+        W::CollisionPoly { ybn, child, poly } => {
+            let file = super::collision_world::ybn_entry(p, *ybn)?.id;
+            let (c, i) = file_change(p, file, |d| {
+                let b = ce::bounds_mut(d.ybn_mut()?, *child)?;
+                ce::clone_triangle(ce::geometry_mut(b)?, *poly)
+            })?;
+            let nr = ItemRef {
+                file,
+                kind: ItemKind::BoundPoly { bounds: *child },
+                index: i,
+            };
+            Some((
+                vec![c],
+                W::CollisionPoly {
+                    ybn: *ybn,
+                    child: *child,
+                    poly: i,
+                },
+                Some(nr),
+            ))
+        }
+        // `NewCollisionBounds(type, copy)`: an empty bounds of the same type with the header
+        // fields of the original, added to the composite (a position at the origin)
+        W::CollisionBounds { ybn, child } if *child > 0 => {
+            let file = super::collision_world::ybn_entry(p, *ybn)?.id;
+            let src = ce::bounds_ref(p.entry(file)?.data.ybn()?, *child)?;
+            let v = ItemValue::Bounds(Box::new(ce::blank_like(src)));
+            insert_copy(
+                p,
+                ItemRef {
+                    file,
+                    kind: ItemKind::Bounds,
+                    index: usize::MAX,
+                },
+                v,
+                w,
+            )
         }
         W::Audio { .. } => {
             let r = world_to_project(p, w)?;
@@ -1288,5 +1331,132 @@ mod tests {
         let back = crate::project::trains::TrainTrack::parse(&tr.to_text());
         assert_eq!(back.nodes.len(), n + 1);
         eprintln!("{}: {} -> {} nodes", e.name, n, back.nodes.len());
+    }
+
+    fn ybn_project() -> (ProjectWindow, u32) {
+        use cw_resource::bounds::{
+            BoundComposite, BoundGeometry, BoundPolygon, BoundPolygonTriangle, BoundsData,
+            BoundsType,
+        };
+        let g = BoundGeometry {
+            vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            polygons: vec![BoundPolygon::Triangle(BoundPolygonTriangle {
+                tri_area: 0.5,
+                tri_index: [0, 1, 2],
+                edge_index: [0xFFFF; 3],
+            })],
+            polygon_material_indices: vec![0],
+            materials: vec![Default::default()],
+            ..Default::default()
+        };
+        let mut child = cw_resource::bounds_write::new_bounds(
+            BoundsType::Geometry,
+            BoundsData::Geometry(Box::new(g)),
+        );
+        child.margin = 0.25;
+        let mut c = BoundComposite::default();
+        c.children.push(Some(child));
+        let root = cw_resource::bounds_write::new_bounds(
+            BoundsType::Composite,
+            BoundsData::Composite(Box::new(c)),
+        );
+        let mut p = Project::new();
+        p.add_entry(
+            ProjectFileKind::Ybn,
+            "coll1.ybn".into(),
+            PathBuf::new(),
+            FileData::Ybn(Box::new(root)),
+        )
+        .unwrap();
+        let w = ProjectWindow {
+            project: Some(p),
+            ..Default::default()
+        };
+        (w, cw_core::joaat_lower("coll1"))
+    }
+
+    #[test]
+    fn cloning_a_collision_poly_adds_a_polygon_with_new_vertices() {
+        let (mut w, hash) = ybn_project();
+        let src = W::CollisionPoly {
+            ybn: hash,
+            child: 1,
+            poly: 0,
+        };
+        let done = w.clone_world_items(&[src]).expect("clone");
+        assert_eq!(
+            done.refs,
+            vec![W::CollisionPoly {
+                ybn: hash,
+                child: 1,
+                poly: 1
+            }]
+        );
+        let p = w.project.as_ref().unwrap();
+        let b = p.files[0].data.ybn().unwrap();
+        let g = b.composite().unwrap().children[0]
+            .as_ref()
+            .unwrap()
+            .geometry()
+            .unwrap();
+        assert_eq!((g.polygons.len(), g.vertices.len()), (2, 6));
+        assert!(p.any_changes());
+        // one undo step, and undo / redo through the world's clone ops
+        assert_eq!(w.undo.steps().len(), 1);
+        w.apply_clone_op(CloneOp::Undo(done.id));
+        let p = w.project.as_ref().unwrap();
+        let b = p.files[0].data.ybn().unwrap();
+        let g = b.composite().unwrap().children[0]
+            .as_ref()
+            .unwrap()
+            .geometry()
+            .unwrap();
+        assert_eq!(g.polygons.len(), 1);
+    }
+
+    #[test]
+    fn cloning_collision_bounds_adds_an_empty_bounds_with_the_header_of_the_original() {
+        let (mut w, hash) = ybn_project();
+        let done = w
+            .clone_world_items(&[W::CollisionBounds {
+                ybn: hash,
+                child: 1,
+            }])
+            .expect("clone");
+        assert_eq!(
+            done.refs,
+            vec![W::CollisionBounds {
+                ybn: hash,
+                child: 2
+            }]
+        );
+        let b = w.project.as_ref().unwrap().files[0].data.ybn().unwrap();
+        let kids = &b.composite().unwrap().children;
+        assert_eq!(kids.len(), 2);
+        let n = kids[1].as_ref().unwrap();
+        assert_eq!(n.margin, 0.25);
+        assert!(n.geometry().unwrap().polygons.is_empty());
+        // the root cannot be copied (`AddBounds` refuses a second root)
+        assert!(
+            w.clone_world_items(&[W::CollisionBounds {
+                ybn: hash,
+                child: 0
+            }])
+            .is_err()
+        );
+    }
+
+    /// CodeWalker needs the project window only: `NewObject` makes a project when there is none.
+    #[test]
+    fn a_clone_without_a_project_creates_one() {
+        let mut w = ProjectWindow {
+            open: true,
+            ..Default::default()
+        };
+        assert!(w.project.is_none());
+        // nothing to copy here, but the project exists afterwards like `NewProject()` makes it
+        let r = w.clone_world_items(&[W::CarGen { ymap: 1, index: 0 }]);
+        assert!(r.is_err());
+        assert!(w.project.is_some());
     }
 }

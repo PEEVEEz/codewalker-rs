@@ -73,7 +73,12 @@ impl ProjectWindow {
         match item {
             W::Audio { file, .. } => self.add_game_audio(*file),
             W::TrainNode { track, .. } => self.add_game_train(*track),
-            W::NavPoint { cell, .. } => self.add_game_navmesh(*cell),
+            W::NavPoint { cell, .. } | W::NavPoly { cell, .. } | W::NavPortal { cell, .. } => {
+                self.add_game_navmesh(*cell)
+            }
+            W::CollisionPoly { ybn, .. }
+            | W::CollisionVertex { ybn, .. }
+            | W::CollisionBounds { ybn, .. } => self.add_game_ybn(*ybn),
             W::ScenarioPoint { region, .. }
             | W::ScenarioEntityPoint { region, .. }
             | W::ScenarioNode { region, .. } => self.add_game_scenario(*region),

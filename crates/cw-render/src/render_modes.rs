@@ -314,6 +314,11 @@ impl RmState {
         }
     }
 
+    /// The extra vertex stream of a mesh for the render mode pipelines: its own or zeros.
+    pub(super) fn extra_of<'a>(&'a self, mesh: &'a GpuMesh) -> &'a wgpu::Buffer {
+        mesh.extra_vb.as_ref().unwrap_or(&self.zero_buf)
+    }
+
     /// Drop the pipelines (after the shader was replaced).
     pub(super) fn clear_pipelines(&mut self) {
         self.pipelines.clear();
@@ -412,12 +417,20 @@ impl Renderer {
             self.set_deferred_lights(all);
             frame.base_lights = Some(base);
         }
+        self.fx.rm_mode = [0.0; 4];
         if !on {
             return frame;
         }
         // the debug views replace every material
         self.fx.options.material_variants = false;
         let (kind, index) = opts.render_mode.shader_params();
+        // the grass and the water quads read the mode from their own globals (1 + kind)
+        self.fx.rm_mode = [
+            kind + 1.0,
+            index,
+            opts.texture_sampler.min(TEXTURE_SAMPLERS.len() - 1) as f32,
+            opts.texture_coord.clamp(1, 3) as f32,
+        ];
         let raw = ModeRaw {
             v: [
                 kind,
@@ -430,10 +443,13 @@ impl Renderer {
             .write_buffer(&self.rm.param_buf, 0, bytemuck::bytes_of(&raw));
         // zero stream long enough for the meshes drawn without extra data
         let mut need = 0u64;
+        // (the grass blades read the stream too)
+        let grass: Vec<ModelId> = self.fx.grass.visible_batches().map(|b| b.2).collect();
         let ids = batches
             .iter()
             .map(|b| b.0)
-            .chain(blended.iter().map(|b| b.1));
+            .chain(blended.iter().map(|b| b.1))
+            .chain(grass);
         for id in ids {
             if let Some(m) = self.models.get(&id) {
                 for mesh in &m.meshes {
@@ -603,11 +619,11 @@ impl Renderer {
                     continue;
                 };
                 let i = blend_start + n as u32;
-                for mesh in model
-                    .meshes
-                    .iter()
-                    .filter(|m| m.alpha_mode == AlphaMode::Blend)
-                {
+                // (CodeWalker's deferred decal modes 3 / 4 write no colour)
+                for mesh in model.meshes.iter().filter(|m| {
+                    m.alpha_mode == AlphaMode::Blend
+                        && !(gbuffer && m.variant.as_ref().is_some_and(|v| v.decal_mode >= 3))
+                }) {
                     draw(pass, mesh, i..i + 1);
                 }
             }

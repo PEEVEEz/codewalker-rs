@@ -21,6 +21,94 @@ pub struct GpuTexture {
     /// GPU memory of all mips (format and size; block compressed sizes are rounded up to
     /// whole 4x4 blocks).
     pub bytes: u64,
+    /// Some texel of the texture has an alpha at or below CodeWalker's alpha test (0.33), so a
+    /// pass that tests the alpha (`ShadowPS`) can discard pixels of it. Textures that cannot
+    /// are drawn without the test. Filtering only mixes texels, so the smaller mips cannot go
+    /// below the smallest texel of mip 0.
+    pub can_cut: bool,
+}
+
+/// The alpha test of CodeWalker's `BasicPS` / `ShadowPS` as an 8 bit value (`a <= 0.33`).
+const CUT_ALPHA: u8 = 84;
+
+/// Memo of [`can_cut`] by texture key (a texture is sent with its pixels once, later models
+/// only refer to its key).
+fn cut_memo() -> &'static std::sync::Mutex<std::collections::HashMap<u64, bool>> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+/// Does the input have texels the alpha test discards? A texture with a key is scanned once;
+/// a reference to a key that has not been scanned counts as such (so it is tested, never wrong).
+pub fn input_can_cut(input: &TextureInput) -> bool {
+    let known = input
+        .key
+        .and_then(|k| cut_memo().lock().ok()?.get(&k).copied());
+    if let Some(c) = known {
+        return c;
+    }
+    if input.mips.is_empty() {
+        return true;
+    }
+    let c = scan_can_cut(input);
+    if let Some(k) = input.key
+        && let Ok(mut m) = cut_memo().lock()
+    {
+        m.insert(k, c);
+    }
+    c
+}
+
+/// Scan mip 0 for alpha values at or below the alpha test. Block compressed data is judged by
+/// its endpoints / indices (conservative: BC7 counts as having them).
+fn scan_can_cut(input: &TextureInput) -> bool {
+    let Some(m0) = input.mips.first() else {
+        return true;
+    };
+    let need = input
+        .format
+        .mip_size(input.width.max(1), input.height.max(1));
+    let d = &m0[..m0.len().min(need)];
+    match input.format {
+        // no alpha channel: sampling gives 1
+        TexFormat::Bc4 | TexFormat::Bc5 => false,
+        TexFormat::Rgba8 => d.chunks_exact(4).any(|p| p[3] <= CUT_ALPHA),
+        TexFormat::Bc1 => d.chunks_exact(8).any(|b| {
+            // transparent black texels exist with colour 0 <= colour 1 and the index 3
+            let c0 = u16::from_le_bytes([b[0], b[1]]);
+            let c1 = u16::from_le_bytes([b[2], b[3]]);
+            c0 <= c1
+                && b[4..8]
+                    .iter()
+                    .any(|&i| (0..4).any(|k| (i >> (k * 2)) & 3 == 3))
+        }),
+        // 4 bit alpha: 5 / 15 is above the test, 4 / 15 is not
+        TexFormat::Bc2 => d
+            .chunks_exact(16)
+            .any(|b| b[..8].iter().any(|&v| (v & 15) <= 4 || (v >> 4) <= 4)),
+        TexFormat::Bc3 => d.chunks_exact(16).any(|b| {
+            let (a0, a1) = (b[0], b[1]);
+            if a0 > a1 {
+                // 8 interpolated values between the endpoints: the smallest is a1
+                return a1 <= CUT_ALPHA;
+            }
+            // 6 interpolated values and the extremes 0 and 255, picked by the indices
+            if a0 <= CUT_ALPHA {
+                return true;
+            }
+            let bits = b[2..8]
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, &v)| acc | (v as u64) << (8 * i));
+            (0..16).any(|k| {
+                let idx = (bits >> (3 * k)) & 7;
+                // indices 2..5 mix a0 and a1 (a1 is the larger): the smallest is above a0
+                idx == 6 || (idx == 1 && a1 <= CUT_ALPHA)
+            })
+        }),
+        TexFormat::Bc7 => true,
+    }
 }
 
 /// Map our format to the wgpu format.
@@ -197,6 +285,7 @@ pub fn upload(
         height: input.height,
         mip_count: mips.len() as u32,
         bytes,
+        can_cut: input_can_cut(input),
     })
 }
 

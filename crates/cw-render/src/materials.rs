@@ -134,6 +134,11 @@ pub struct MaterialExt {
     pub emissive_strength: f32,
     /// Decal: alpha is multiplied with the vertex colour alpha, drawn with a depth bias.
     pub decal: bool,
+    /// `BasicPS` decal mode of a decal shader: 3 for `decal_normal_only`, `mirror_decal` and
+    /// `reflect_decal` (the deferred renderer only writes the normals), 4 for `decal_spec_only`
+    /// and `spec_decal` (only the specular), 0 for the other shaders. Forward shading draws them
+    /// as plain decals, without the vertex colour alpha.
+    pub decal_mode: u8,
     /// `decal_dirt` (CodeWalker BasicPS decal mode 2): `DirtDecalMask` selects the channels of the
     /// diffuse texture that make the alpha, the colour is black and the vertex colour alpha is not
     /// used.
@@ -238,6 +243,7 @@ impl Default for MaterialExt {
             emissive_night_only: false,
             emissive_strength: 1.0,
             decal: false,
+            decal_mode: 0,
             dirt_mask: None,
             vertex_colour: VertexColourMode::Ambient,
             billboard: false,
@@ -292,6 +298,9 @@ impl MaterialExt {
         if self.decal {
             f |= F_DECAL;
         }
+        if self.decal_mode >= 3 {
+            f |= F_DECAL_ALT;
+        }
         if self.dirt_mask.is_some() {
             f |= F_DIRT;
         }
@@ -336,6 +345,7 @@ const F_LAYER0: u32 = 256;
 const F_LIVERY: u32 = 4096;
 const F_DIFFUSE2: u32 = 16384;
 const F_BILLBOARD: u32 = 32768;
+const F_DECAL_ALT: u32 = 65536;
 
 /// Which optional textures were actually resolved.
 #[derive(Clone, Copy, Debug, Default)]
@@ -421,6 +431,8 @@ pub struct VariantMesh {
     /// meshes with a second diffuse layer (drawn with the terrain vertex shader).
     pub(crate) terrain: bool,
     pub(crate) decal: bool,
+    /// See [`MaterialExt::decal_mode`].
+    pub(crate) decal_mode: u8,
     pub(crate) billboard: bool,
     /// `water_*` geometry: drawn by the water pass with this data.
     pub(crate) water: Option<crate::water::WaterMesh>,

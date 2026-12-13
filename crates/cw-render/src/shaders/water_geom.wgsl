@@ -162,7 +162,7 @@ fn fs_geom_gbuffer(in: GOut) -> GBufferOut {
     if (g.params.x > 1.5) {
         rgb = s.norm * 0.5 + vec3<f32>(0.5);
     }
-    return gbuffer_blend(rgb, s.norm, vec4<f32>(1.0, 0.0, 0.0, 1.0), wg.ripple.w, 0.0, s.alpha);
+    return gbuffer_blend(rgb, s.norm, vec4<f32>(1.0, 0.0, 0.0, 1.0), sqrt(10.0 * wg.ripple.w), 0.0, s.alpha, in.selected);
 }
 
 @fragment

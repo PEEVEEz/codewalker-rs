@@ -275,6 +275,9 @@ struct GpuMesh {
     skin: Option<skinning::MeshSkin>,
     /// Drawn by the model's merged [`ShadowMesh`] in the shadow passes.
     in_shadow_mesh: bool,
+    /// An opaque mesh whose diffuse texture has texels the alpha test (`ShadowPS`) discards:
+    /// its shadow pass draw tests the texture like the cutout meshes.
+    shadow_cut: bool,
 }
 
 impl GpuMesh {
@@ -949,6 +952,10 @@ impl Renderer {
             };
             let mut gm = self.upload_mesh(m, p, geo, skin);
             gm.in_shadow_mesh = p.in_shadow;
+            gm.shadow_cut = !p.in_shadow
+                && gm.alpha_mode == AlphaMode::Opaque
+                && shadow_alpha_policy(&m.material)
+                && gm._textures.first().is_some_and(|t| t.can_cut);
             gm.variant = self.fx_make_variant(m);
             aabb = aabb.union(&p.aabb);
             vertices += p.vertex_count as usize;
@@ -1053,6 +1060,7 @@ impl Renderer {
             variant: None,
             skin,
             in_shadow_mesh: false,
+            shadow_cut: false,
         }
     }
 
@@ -1073,10 +1081,21 @@ impl Renderer {
             Some(t) if t.format == TexFormat::Bc5 => 2.0,
             Some(_) => 1.0,
         };
-        let cutoff = alpha_test(mat.alpha_mode);
+        let cutoff = if mat.no_alpha_test {
+            -1.0
+        } else {
+            alpha_test(mat.alpha_mode)
+        };
+        // z: an alpha blended mesh (CodeWalker draws those with `DecalMode`: the alpha is
+        // multiplied by the vertex colour alpha)
+        let blended = if mat.alpha_mode == AlphaMode::Blend {
+            1.0
+        } else {
+            0.0
+        };
         let uniform = MaterialUniform {
             tint: mat.tint,
-            params: [cutoff, normal_mode, 0.0, 0.0],
+            params: [cutoff, normal_mode, blended, 0.0],
         };
         let ukey: [u32; 8] = bytemuck::cast(uniform);
         let ubuf = match self.material_bufs.get(&ukey) {
@@ -2239,7 +2258,11 @@ impl Uploader {
             } else {
                 None
             };
-            let in_shadow = m.material.alpha_mode == AlphaMode::Opaque && slot.is_some();
+            // CodeWalker's `ShadowPS` alpha tests every caster; the meshes whose texture cannot
+            // fail the test (most of them) stay in the merged geometry
+            let in_shadow = m.material.alpha_mode == AlphaMode::Opaque
+                && slot.is_some()
+                && !shadow_tests_alpha(&m.material);
             if in_shadow {
                 let base = shadow_pos.len() as u32;
                 shadow_pos.extend(m.positions.iter().map(|p| p.to_array()));
@@ -2262,6 +2285,22 @@ impl Uploader {
             shadow: make_shadow_mesh(&self.device, &shadow_pos, &shadow_idx),
         }
     }
+}
+
+/// Does the shadow pass test the diffuse alpha of an opaque material (the texture has texels at
+/// or below the cutoff)? Textures that are not known yet count as such. Tint palettes read from
+/// the diffuse alpha (`EnableTint == 2`) are not tested (`ShadowPS` sets the alpha to 1).
+fn shadow_tests_alpha(m: &MaterialInput) -> bool {
+    shadow_alpha_policy(m) && m.diffuse.as_ref().is_some_and(texture::input_can_cut)
+}
+
+/// Is the diffuse alpha of the material a coverage (not blended, not a palette column)?
+fn shadow_alpha_policy(m: &MaterialInput) -> bool {
+    m.alpha_mode != AlphaMode::Blend
+        && !m
+            .ext
+            .as_deref()
+            .is_some_and(|e| e.tint_source == crate::materials::TintSource::DiffuseAlpha)
 }
 
 /// The textures a mesh's material resolves when it is uploaded, with their colour spaces (the

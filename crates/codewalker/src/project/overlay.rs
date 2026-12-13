@@ -49,6 +49,9 @@ pub struct Overlay {
     pub lod_light_positions: std::collections::HashMap<u32, Arc<Vec<Vec3>>>,
     /// Scenario regions and audio placements of the project files (world overlays and picking).
     pub world_items: crate::world::project_items::ProjectWorldItems,
+    /// Archetypes of the project's ytyp files: the world uses them instead of the game's of the
+    /// same hash (`GameFileCache.AddProjectArchetype`), so edits of interiors show.
+    pub archetypes: Vec<Arc<cw_world::archetype::Archetype>>,
 }
 
 static OVERLAY: RwLock<Option<Arc<Overlay>>> = RwLock::new(None);
@@ -110,8 +113,10 @@ pub fn apply(
     }
     *CAMERA.lock() = (camera_pos, camera_dir);
     let Some(o) = OVERLAY.read().clone() else {
+        cache.set_project_archetypes(Vec::new());
         return vis;
     };
+    cache.set_project_archetypes(o.archetypes.clone());
     if o.hide_gtav_map {
         vis.clear();
     } else if !o.hidden_ymaps.is_empty() {

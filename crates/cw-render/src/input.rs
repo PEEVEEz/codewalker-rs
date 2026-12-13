@@ -116,6 +116,9 @@ pub struct MaterialInput {
     pub alpha_mode: AlphaMode,
     /// Linear RGBA multiplier applied to the diffuse colour.
     pub tint: [f32; 4],
+    /// Never discard by the diffuse alpha: CodeWalker's `CablePS` has no alpha test (the alpha
+    /// is 1 whatever the texture holds), unlike its `BasicPS` opaque / cutout buckets.
+    pub no_alpha_test: bool,
     /// GTA shader specific parts (terrain layers, tint palette, specular, emissive, decals).
     /// `None` uses the regular mesh shader. See [`crate::materials`].
     pub ext: Option<Box<crate::materials::MaterialExt>>,
@@ -128,6 +131,7 @@ impl Default for MaterialInput {
             normal: None,
             alpha_mode: AlphaMode::Opaque,
             tint: [1.0; 4],
+            no_alpha_test: false,
             ext: None,
         }
     }

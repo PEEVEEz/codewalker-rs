@@ -1014,7 +1014,8 @@ impl WorldView {
             primary_down: vi.primary_down,
             ctrl: vi.ctrl,
             shift: vi.shift,
-            clone_enabled: self.panel.project.has_project,
+            // CodeWalker needs the project window, not a project (`ProjectForm != null`)
+            clone_enabled: self.panel.project.has_project || self.panel.project.window_open,
             world,
             cache,
             entities: &self.instance_entities,

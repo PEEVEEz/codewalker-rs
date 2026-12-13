@@ -761,7 +761,7 @@ impl Renderer {
                     let cutout = match mesh.alpha_mode {
                         AlphaMode::Blend => continue,
                         AlphaMode::Cutout => true,
-                        AlphaMode::Opaque => false,
+                        AlphaMode::Opaque => mesh.shadow_cut,
                     };
                     if cutout_bound != Some(cutout) {
                         pass.set_pipeline(if cutout {

@@ -253,10 +253,12 @@ pub struct Overlays {
     pub frame: OverlayFrame,
     collision: CollisionStreamer,
     materials: Lazy<BoundsMaterialTypes>,
-    coll_geo: HashMap<u32, Arc<Vec<LineVertex>>>,
+    coll_geo: HashMap<(u32, usize), Arc<Vec<LineVertex>>>,
+    /// Meshes of the project's ybn files by name and bounds pointer.
+    proj_coll: HashMap<(u32, usize), Arc<CollisionMesh>>,
     drawable_coll_geo: HashMap<(usize, usize), Arc<Vec<LineVertex>>>,
     path_geo: HashMap<i32, Arc<CellGeo>>,
-    nav_geo: HashMap<(i32, i32), Arc<CellGeo>>,
+    nav_geo: HashMap<((i32, i32), usize), Arc<CellGeo>>,
     trains: Lazy<Trains>,
     popzones: Lazy<PopZones>,
     scenarios: Lazy<Scenarios>,
@@ -278,6 +280,7 @@ impl Default for Overlays {
             collision: CollisionStreamer::default(),
             materials: Lazy::new(),
             coll_geo: HashMap::new(),
+            proj_coll: HashMap::new(),
             drawable_coll_geo: HashMap::new(),
             path_geo: HashMap::new(),
             nav_geo: HashMap::new(),
@@ -486,6 +489,7 @@ impl Overlays {
     pub fn reset(&mut self) {
         self.collision.clear();
         self.coll_geo.clear();
+        self.proj_coll.clear();
         self.path_geo.clear();
         self.nav_geo.clear();
         self.trains.reset();
@@ -605,12 +609,44 @@ impl Overlays {
         let rpf = c.cache.rpf().clone();
         let dlc = c.cache.options().enable_dlc;
         let mats = self.materials.get(move || load_material_types(&rpf, dlc));
-        let meshes = self
+        let mut meshes = self
             .collision
             .update(c.world, c.cache, c.cam, self.opts.collision_radius);
+        // `GetVisibleYbns`: the project's ybn files replace the game's of the same name, and
+        // "Render GTAV Map" off hides the game's
+        if let Some(pr) = self.frame.project.clone() {
+            if pr.hide_gtav_map {
+                meshes.clear();
+            }
+            let ours: std::collections::HashSet<u32> =
+                pr.world_items.ybns.iter().map(|y| y.name).collect();
+            meshes.retain(|m| !ours.contains(&m.name));
+            let reach = self.opts.collision_radius;
+            let mut keep = std::collections::HashSet::new();
+            for y in &pr.world_items.ybns {
+                let key = (y.name, Arc::as_ptr(&y.bounds) as usize);
+                keep.insert(key);
+                let m = self
+                    .proj_coll
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(CollisionMesh::from_bounds(y.name, &y.bounds)))
+                    .clone();
+                if m.tris.is_empty() {
+                    continue;
+                }
+                let b = Aabb::new(m.min - Vec3::splat(reach), m.max + Vec3::splat(reach));
+                if b.is_valid() && c.cam.cmpge(b.min).all() && c.cam.cmple(b.max).all() {
+                    meshes.push(m);
+                }
+            }
+            self.proj_coll.retain(|k, _| keep.contains(k));
+        } else if !self.proj_coll.is_empty() {
+            self.proj_coll.clear();
+        }
         if draw {
             for m in &meshes {
-                let geo = self.coll_geo.entry(m.name).or_insert_with(|| {
+                let key = (m.name, Arc::as_ptr(m) as usize);
+                let geo = self.coll_geo.entry(key).or_insert_with(|| {
                     let mut v = Vec::with_capacity(m.tris.len() * 3);
                     for t in &m.tris {
                         let base = mats
@@ -634,7 +670,10 @@ impl Overlays {
             }
         }
         if self.coll_geo.len() > 600 {
-            let keep: std::collections::HashSet<u32> = meshes.iter().map(|m| m.name).collect();
+            let keep: std::collections::HashSet<(u32, usize)> = meshes
+                .iter()
+                .map(|m| (m.name, Arc::as_ptr(m) as usize))
+                .collect();
             self.coll_geo.retain(|k, _| keep.contains(k));
         }
         if draw && self.opts.collision_drawable {
@@ -761,7 +800,23 @@ impl Overlays {
 
     fn update_nav(&mut self, c: &OverlayCtx, scene: &mut Scene, draw: bool) {
         let mut out = Vec::new();
-        for (cell, st) in c.world.navmeshes_near(c.cam, 1) {
+        let mine = self.frame.project.clone();
+        let mut game: Vec<_> = c.world.navmeshes_near(c.cam, 1).into_iter().collect();
+        // the project's navmesh replaces the game's cell (`GetVisibleNavmeshes` style) and is
+        // shown when it is near, even if the game cell is not loaded
+        if let Some(pr) = &mine {
+            if pr.hide_gtav_map {
+                game.clear();
+            }
+            for (cell, y) in &pr.world_items.ynvs {
+                game.retain(|(c2, _)| c2 != cell);
+                let near = cw_world::space::NavGrid::cells_around(c.cam, 1).contains(cell);
+                if near {
+                    game.push((*cell, LoadState::Loaded(y.clone())));
+                }
+            }
+        }
+        for (cell, st) in game {
             if let LoadState::Loaded(f) = st {
                 if self.opts.path_bounds
                     && c.mode == SelectionMode::NavMesh
@@ -775,7 +830,7 @@ impl Overlays {
                 if draw {
                     let g = self
                         .nav_geo
-                        .entry(cell)
+                        .entry((cell, Arc::as_ptr(&f) as usize))
                         .or_insert_with(|| Arc::new(nav_cell_geo(&f)))
                         .clone();
                     scene.triangles.extend_from_slice(&g.tris);
@@ -800,7 +855,20 @@ impl Overlays {
         if self.nav_geo.len() > 64 {
             self.nav_geo.clear();
         }
-        super::project_items::set_game_ynvs(&out);
+        // only the game's cells may be copied into the project
+        let game_only: Vec<_> = out
+            .iter()
+            .filter(|(cell, f)| {
+                !mine.as_ref().is_some_and(|p| {
+                    p.world_items
+                        .ynvs
+                        .iter()
+                        .any(|(c2, y)| c2 == cell && Arc::ptr_eq(y, f))
+                })
+            })
+            .cloned()
+            .collect();
+        super::project_items::set_game_ynvs(&game_only);
         self.frame.ynvs = out;
     }
 
