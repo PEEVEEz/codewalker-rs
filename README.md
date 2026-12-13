@@ -37,8 +37,6 @@ model viewer and world viewer.
   YPT / YLD / MRF / GTXD / distant lights / record viewers, binary search and extract tools.
 - **CLI** (`cw-cli`): list, search, extract, convert and verify files from the command line.
 
-Known gaps are listed in `docs/PARITY.md`.
-
 ## Building
 
 Requires Rust 1.85+ (edition 2024).
@@ -97,8 +95,6 @@ game. The keys are cached after the first scan.
 | `cw-render` | wgpu renderer |
 | `cw-cli` | command-line tool |
 | `codewalker` | egui desktop app |
-
-See [docs/PORTING.md](docs/PORTING.md) for how the C# code is ported.
 
 ## Credits
 

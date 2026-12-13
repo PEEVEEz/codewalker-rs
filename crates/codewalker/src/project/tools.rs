@@ -239,6 +239,51 @@ pub fn entity_matrix(e: &cw_meta::ymap::YmapEntity) -> Mat4 {
     }
 }
 
+type ArchSnap = (u32, u64, Vec<Arc<cw_world::archetype::Archetype>>);
+static ARCH_SNAPS: parking_lot::Mutex<Vec<ArchSnap>> = parking_lot::Mutex::new(Vec::new());
+
+struct HashWriter(std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        use std::hash::Hasher;
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// The archetypes of the project's ytyp files (`AddProjectArchetypes`): an unchanged file keeps
+/// its `Arc`s, so the world does not see a change.
+pub fn project_archetypes(p: &Project) -> Vec<Arc<cw_world::archetype::Archetype>> {
+    use std::fmt::Write;
+    let mut snaps = ARCH_SNAPS.lock();
+    let mut next: Vec<ArchSnap> = Vec::new();
+    let mut out = Vec::new();
+    for e in &p.files {
+        let FileData::Ytyp(y) = &e.data else { continue };
+        let name = if y.name_hash != 0 {
+            y.name_hash
+        } else {
+            joaat_lower(&e.stem())
+        };
+        let mut w = HashWriter(std::collections::hash_map::DefaultHasher::new());
+        let _ = write!(w, "{:?}", y.archetypes);
+        let fp = std::hash::Hasher::finish(&w.0);
+        let list = match snaps.iter().find(|(n, f, _)| *n == name && *f == fp) {
+            Some((_, _, l)) => l.clone(),
+            None => y
+                .archetypes
+                .iter()
+                .map(|a| Arc::new(cw_world::archetype::Archetype::new(a.clone(), name)))
+                .collect(),
+        };
+        out.extend(list.iter().cloned());
+        next.push((name, fp, list));
+    }
+    *snaps = next;
+    out
+}
+
 /// Build the world overlay for the project.
 pub fn build_overlay(
     p: &Project,
@@ -350,6 +395,22 @@ pub fn build_overlay(
         .filter_map(|e| e.data.rel().map(|y| (e.name.clone(), y)))
         .collect();
     o.world_items = crate::world::project_items::build(&scenarios, &audio, cache);
+    let ybns: Vec<_> = p
+        .files
+        .iter()
+        .filter_map(|e| match &e.data {
+            FileData::Ybn(b) => Some((e.stem(), &**b)),
+            _ => None,
+        })
+        .collect();
+    o.world_items.ybns = crate::world::project_items::snapshot_ybns(&ybns);
+    let ynvs: Vec<_> = p
+        .files
+        .iter()
+        .filter_map(|e| Some((super::ynv_cell(e)?, e.data.ynv()?)))
+        .collect();
+    o.world_items.ynvs = crate::world::project_items::snapshot_ynvs(&ynvs);
+    o.archetypes = project_archetypes(p);
     if let Some(r) = selected
         && let Some(v) = get_item(p, r)
     {

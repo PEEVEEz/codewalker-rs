@@ -31,6 +31,19 @@ pub struct ProjectWorldItems {
     pub audio: Arc<AudioZones>,
     /// Name hashes of the project's audio files (the game placements of these files are hidden).
     pub audio_files: HashSet<u32>,
+    /// The project's collision files (they replace the game's ybn of the same name).
+    pub ybns: Vec<ProjectYbn>,
+    /// The project's navmeshes by grid cell (they replace the game's cell).
+    pub ynvs: Vec<((i32, i32), Arc<cw_formats::YnvFile>)>,
+}
+
+/// A collision file of the project as the world shows it.
+#[derive(Clone)]
+pub struct ProjectYbn {
+    /// Name hash of the file (`joaat` of the lower case stem, like the world's bounds store).
+    pub name: u32,
+    /// The bounds; a new `Arc` after every change, so caches keyed by the pointer follow edits.
+    pub bounds: Arc<cw_resource::bounds::Bounds>,
 }
 
 impl std::fmt::Debug for ProjectWorldItems {
@@ -38,6 +51,8 @@ impl std::fmt::Debug for ProjectWorldItems {
         f.debug_struct("ProjectWorldItems")
             .field("scenarios", &self.scenarios.len())
             .field("audio_placements", &self.audio.placements.len())
+            .field("ybns", &self.ybns.len())
+            .field("ynvs", &self.ynvs.len())
             .finish()
     }
 }
@@ -75,6 +90,126 @@ impl ProjectWorldItems {
         }
         game
     }
+}
+
+/// Hash of what the world draws of a bounds (transforms, vertices, polygons, materials).
+fn bounds_fingerprint(b: &cw_resource::bounds::Bounds) -> u64 {
+    use cw_resource::bounds::BoundsData;
+    use std::hash::{Hash, Hasher};
+    fn walk(b: &cw_resource::bounds::Bounds, h: &mut std::collections::hash_map::DefaultHasher) {
+        for f in b.transform.to_cols_array() {
+            f.to_bits().hash(h);
+        }
+        for f in b.box_min.to_array().into_iter().chain(b.box_max.to_array()) {
+            f.to_bits().hash(h);
+        }
+        match &b.data {
+            BoundsData::Composite(c) => {
+                c.children.len().hash(h);
+                for ch in c.children.iter().flatten() {
+                    walk(ch, h);
+                }
+            }
+            _ => {
+                if let Some(g) = b.geometry() {
+                    g.polygons.len().hash(h);
+                    g.polygon_material_indices.hash(h);
+                    for v in &g.vertices {
+                        for f in v.to_array() {
+                            f.to_bits().hash(h);
+                        }
+                    }
+                    for f in g.center_geom.to_array() {
+                        f.to_bits().hash(h);
+                    }
+                    for p in &g.polygons {
+                        if let cw_resource::bounds::BoundPolygon::Triangle(t) = p {
+                            t.tri_index.hash(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(b, &mut h);
+    h.finish()
+}
+
+/// Hash of what the world draws of a navmesh (vertices, points, portals).
+fn ynv_fingerprint(y: &cw_formats::YnvFile) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    y.polys.len().hash(&mut h);
+    for p in &y.polys {
+        p.vertices.len().hash(&mut h);
+        for v in &p.vertices {
+            for f in v.to_array() {
+                f.to_bits().hash(&mut h);
+            }
+        }
+    }
+    for p in &y.points {
+        for f in p.position.to_array() {
+            f.to_bits().hash(&mut h);
+        }
+    }
+    for p in &y.portals {
+        p.raw.angle.hash(&mut h);
+        for f in p
+            .position_from
+            .to_array()
+            .into_iter()
+            .chain(p.position_to.to_array())
+        {
+            f.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+type YbnSnap = (u32, u64, Arc<cw_resource::bounds::Bounds>);
+type YnvSnap = ((i32, i32), u64, Arc<cw_formats::YnvFile>);
+static YBN_SNAPS: Mutex<Vec<YbnSnap>> = Mutex::new(Vec::new());
+static YNV_SNAPS: Mutex<Vec<YnvSnap>> = Mutex::new(Vec::new());
+
+/// The collision files of the project as world items: an unchanged file keeps its `Arc`.
+pub fn snapshot_ybns(files: &[(String, &cw_resource::bounds::Bounds)]) -> Vec<ProjectYbn> {
+    let mut snaps = YBN_SNAPS.lock();
+    let mut out = Vec::new();
+    let mut next = Vec::new();
+    for (stem, b) in files {
+        let name = joaat_lower(stem);
+        let fp = bounds_fingerprint(b);
+        let arc = match snaps.iter().find(|(n, f, _)| *n == name && *f == fp) {
+            Some((_, _, a)) => a.clone(),
+            None => Arc::new((*b).clone()),
+        };
+        next.push((name, fp, arc.clone()));
+        out.push(ProjectYbn { name, bounds: arc });
+    }
+    *snaps = next;
+    out
+}
+
+/// The navmeshes of the project as world items: an unchanged file keeps its `Arc`.
+pub fn snapshot_ynvs(
+    files: &[((i32, i32), &cw_formats::YnvFile)],
+) -> Vec<((i32, i32), Arc<cw_formats::YnvFile>)> {
+    let mut snaps = YNV_SNAPS.lock();
+    let mut out = Vec::new();
+    let mut next = Vec::new();
+    for (cell, y) in files {
+        let fp = ynv_fingerprint(y);
+        let arc = match snaps.iter().find(|(c, f, _)| c == cell && *f == fp) {
+            Some((_, _, a)) => a.clone(),
+            None => Arc::new((*y).clone()),
+        };
+        next.push((*cell, fp, arc.clone()));
+        out.push((*cell, arc));
+    }
+    *snaps = next;
+    out
 }
 
 /// Name hash of an audio file as used by the world's audio placements

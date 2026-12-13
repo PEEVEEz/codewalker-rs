@@ -83,6 +83,8 @@ pub(crate) struct WaterVertex {
     pos: [f32; 3],
     /// Vertex colour value (`a / 255`, the shader's `Colour0.r`).
     value: f32,
+    /// Texture coordinates (`RenderableWaterQuad`: metres from the quad's minimum corner).
+    uv: [f32; 2],
 }
 
 /// Triangle vertices of a quad (`RenderableWaterQuad.Init`).
@@ -127,6 +129,7 @@ pub(crate) fn build_vertices(quads: &[WaterQuadInput]) -> Vec<WaterVertex> {
             v.push(WaterVertex {
                 pos: p,
                 value: alpha_of(q, p),
+                uv: [p[0] - q.min[0], p[1] - q.min[1]],
             });
         }
     }
@@ -160,6 +163,9 @@ pub(crate) struct WaterUniform {
     ripple: [f32; 4],
     /// x bump textures ready, y fog texture ready, z time in seconds, w unused.
     flags: [f32; 4],
+    /// Render mode: x 0 = regular shading, else 1 + kind (0 single texture, 1 tangents,
+    /// 2 vertex colour, 3 texture coordinates).
+    mode: [f32; 4],
     /// rgb light ambient colour (linear), w 1 when set (otherwise the hemisphere is used).
     amb: [f32; 4],
     /// rgb default water colour (display space), w alpha without the fog texture.
@@ -197,6 +203,8 @@ pub(crate) struct WaterFrame {
     pub ambient: Option<[f32; 3]>,
     pub colour: [f32; 3],
     pub opacity: f32,
+    /// Render mode (see [`WaterUniform::mode`]).
+    pub mode: [f32; 4],
 }
 
 /// GPU state of the water pass.
@@ -359,8 +367,8 @@ impl WaterRenderer {
             ],
             immediate_size: 0,
         });
-        const ATTRS: [wgpu::VertexAttribute; 2] =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32];
+        const ATTRS: [wgpu::VertexAttribute; 3] =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cw water"),
             layout: Some(&pl),
@@ -615,6 +623,7 @@ impl WaterRenderer {
             fog: [FOG_MIN[0], FOG_MIN[1], inv[0], inv[1]],
             ripple: [2.1, 0.02, 4.5, if f.specular { 4.2 } else { 0.0 }],
             flags: [bumps as u32 as f32, fog as u32 as f32, f.time, 0.0],
+            mode: f.mode,
             amb: [amb[0], amb[1], amb[2], f.ambient.is_some() as u32 as f32],
             colour: [f.colour[0], f.colour[1], f.colour[2], f.opacity],
         };
@@ -739,8 +748,8 @@ mod tests {
 
     #[test]
     fn uniform_size() {
-        assert_eq!(std::mem::size_of::<WaterUniform>(), 96);
-        assert_eq!(std::mem::size_of::<WaterVertex>(), 16);
+        assert_eq!(std::mem::size_of::<WaterUniform>(), 112);
+        assert_eq!(std::mem::size_of::<WaterVertex>(), 24);
         assert_eq!(std::mem::size_of::<GeomUniform>(), 64);
     }
 }

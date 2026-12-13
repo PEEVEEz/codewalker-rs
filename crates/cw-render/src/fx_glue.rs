@@ -192,10 +192,12 @@ impl Renderer {
         keep.extend(diffuse2);
         self.fx.has_variants = true;
         self.fx.has_water_meshes |= water_mesh.is_some();
+        self.fx.has_decal_modes |= ext.decal_mode >= 3;
         Some(VariantMesh {
             ext_bg,
             terrain,
             decal: ext.decal,
+            decal_mode: ext.decal_mode,
             billboard: ext.billboard,
             water: water_mesh,
             extra_vb,
@@ -227,7 +229,11 @@ impl Renderer {
             blend: if key.blend { Some(ALPHA_BLEND) } else { None },
             write_mask: wgpu::ColorWrites::COLOR,
         })];
-        let gbuffer = deferred::gbuffer_targets_for(key.blend);
+        let gbuffer = if key.decal_mode >= 3 {
+            deferred::gbuffer_decal_targets(key.decal_mode)
+        } else {
+            deferred::gbuffer_targets_for(key.blend)
+        };
         let p = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -373,6 +379,7 @@ impl Renderer {
                 billboard,
                 blend,
                 decal,
+                decal_mode: 0,
                 cull,
                 polygon_line,
                 gbuffer,
@@ -387,6 +394,15 @@ impl Renderer {
                 for decal in [false, true] {
                     self.fx_variant_pipeline(key(terrain, false, true, decal, gbuffer));
                 }
+                if gbuffer && self.fx.has_decal_modes {
+                    // decal_normal_only / decal_spec_only write one G-buffer target only
+                    for decal_mode in [3, 4] {
+                        self.fx_variant_pipeline(VariantKey {
+                            decal_mode,
+                            ..key(terrain, false, true, true, true)
+                        });
+                    }
+                }
             }
         }
     }
@@ -399,6 +415,7 @@ impl Renderer {
             billboard,
             blend,
             decal,
+            decal_mode: 0,
             cull: false,
             polygon_line: false,
             gbuffer,
@@ -416,6 +433,14 @@ impl Renderer {
             key(false, false, true, true, true),
             key(true, false, true, true, false),
             key(true, false, true, true, true),
+            VariantKey {
+                decal_mode: 3,
+                ..key(false, false, true, true, true)
+            },
+            VariantKey {
+                decal_mode: 4,
+                ..key(false, false, true, true, true)
+            },
         ] {
             self.fx_variant_pipeline(k);
         }
@@ -465,6 +490,7 @@ impl Renderer {
                     billboard: v.billboard,
                     blend: false,
                     decal: false,
+                    decal_mode: 0,
                     cull,
                     polygon_line: false,
                     gbuffer: true,
@@ -523,6 +549,7 @@ impl Renderer {
             billboard: v.billboard,
             blend: true,
             decal: v.decal,
+            decal_mode: v.decal_mode,
             cull,
             polygon_line: false,
             gbuffer: true,
@@ -619,6 +646,7 @@ impl Renderer {
         }
 
         // grass (alpha to coverage, depth written)
+        let rm_grass = fx.rm_mode[0] > 0.5;
         if fx.options.grass {
             let mut any = false;
             for (buf, count, model) in fx.grass.visible_batches() {
@@ -626,7 +654,7 @@ impl Renderer {
                     continue;
                 };
                 if !any {
-                    pass.set_pipeline(fx.grass.pipeline_gbuffer());
+                    pass.set_pipeline(fx.grass.pipeline_gbuffer(rm_grass));
                     last.set(None);
                     pass.set_bind_group(2, &fx.fxg_bg, &[]);
                     out.pipeline_sets += 1;
@@ -637,6 +665,9 @@ impl Renderer {
                 for mesh in &model.meshes {
                     pass.set_bind_group(1, &mesh.material_bg, &[]);
                     pass.set_vertex_buffer(0, mesh.vb());
+                    if rm_grass {
+                        pass.set_vertex_buffer(2, self.rm.extra_of(mesh).slice(..));
+                    }
                     pass.set_index_buffer(mesh.ib(), mesh.index_format);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..count);
                     out.draw_calls += 1;
@@ -755,6 +786,7 @@ impl Renderer {
                 billboard: v.billboard,
                 blend,
                 decal: v.decal && blend,
+                decal_mode: 0,
                 cull,
                 polygon_line,
                 gbuffer: false,
@@ -802,6 +834,7 @@ impl Renderer {
         }
 
         // grass
+        let rm_grass = fx.rm_mode[0] > 0.5;
         if do_grass && fx.options.grass {
             let mut any = false;
             for (buf, count, model) in fx.grass.visible_batches() {
@@ -809,7 +842,7 @@ impl Renderer {
                     continue;
                 };
                 if !any {
-                    pass.set_pipeline(fx.grass.pipeline());
+                    pass.set_pipeline(fx.grass.pipeline(rm_grass));
                     pass.set_bind_group(2, &fx.fxg_bg, &[]);
                     any = true;
                 }
@@ -817,6 +850,9 @@ impl Renderer {
                 for mesh in &model.meshes {
                     pass.set_bind_group(1, &mesh.material_bg, &[]);
                     pass.set_vertex_buffer(0, mesh.vb());
+                    if rm_grass {
+                        pass.set_vertex_buffer(2, self.rm.extra_of(mesh).slice(..));
+                    }
                     pass.set_index_buffer(mesh.ib(), mesh.index_format);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..count);
                     calls += 1;

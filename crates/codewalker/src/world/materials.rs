@@ -68,26 +68,27 @@ pub fn proxy_geometries(
 
 /// Shaders CodeWalker's world renderer does not draw (`ShaderManager.GroupBatches`: shadow proxies
 /// `cpv_only`, `decal_shadow_only`, `trees_shadow_proxy`, and the unported `grass_fur` /
-/// `grass_fur_mask`), and the decals that leave the colour alone in CodeWalker's deferred
-/// renderer (`BasicPS_Deferred` decal modes 3 / 4: `decal_normal_only`, `mirror_decal`,
-/// `reflect_decal` only write normals, `decal_spec_only`, `spec_decal` only specular; this
-/// renderer has no G-buffer pass for them). Their geometries are left out of the world models.
+/// `grass_fur_mask`). Their geometries are left out of the world models. (The decals of
+/// `BasicPS` decal modes 3 / 4 are drawn: see [`decal_mode`].)
 pub fn shader_not_drawn(shader_name: &str) -> bool {
     let n = shader_name.to_ascii_lowercase();
     let n = n.strip_suffix(".sps").unwrap_or(&n);
     matches!(
         n,
-        "cpv_only"
-            | "decal_shadow_only"
-            | "trees_shadow_proxy"
-            | "grass_fur"
-            | "grass_fur_mask"
-            | "decal_normal_only"
-            | "mirror_decal"
-            | "reflect_decal"
-            | "decal_spec_only"
-            | "spec_decal"
+        "cpv_only" | "decal_shadow_only" | "trees_shadow_proxy" | "grass_fur" | "grass_fur_mask"
     )
+}
+
+/// `BasicShader.SetGeomVars` decal mode of a decal shader besides the regular 1: 3 for
+/// `decal_normal_only`, `mirror_decal` and `reflect_decal` (`BasicPS_Deferred` only writes the
+/// G-buffer normals), 4 for `decal_spec_only` and `spec_decal` (only the specular), else 0.
+pub fn decal_mode(shader_name: &str) -> u8 {
+    let n = shader_name.to_ascii_lowercase();
+    match n.strip_suffix(".sps").unwrap_or(&n) {
+        "decal_normal_only" | "mirror_decal" | "reflect_decal" => 3,
+        "decal_spec_only" | "spec_decal" => 4,
+        _ => 0,
+    }
 }
 
 /// The dictionaries to search for `txd`, in order: HD variants first (when enabled), then the
@@ -256,6 +257,7 @@ pub fn apply(
         emissive,
         emissive_night_only: emissive && (name.contains("night") || name.contains("geomnightonly")),
         decal,
+        decal_mode: decal_mode(&name),
         billboard,
         ..Default::default()
     };
@@ -403,8 +405,15 @@ mod tests {
         assert!(!shader_not_drawn("trees_normal_spec"));
         assert!(!shader_not_drawn("decal"));
         assert!(!shader_not_drawn("decal_dirt"));
-        assert!(shader_not_drawn("decal_normal_only.sps"));
-        assert!(shader_not_drawn("spec_decal"));
+        // drawn like CodeWalker: the decal modes 3 / 4
+        assert!(!shader_not_drawn("decal_normal_only.sps"));
+        assert!(!shader_not_drawn("spec_decal"));
+        assert_eq!(decal_mode("decal_normal_only.sps"), 3);
+        assert_eq!(decal_mode("MIRROR_DECAL"), 3);
+        assert_eq!(decal_mode("reflect_decal"), 3);
+        assert_eq!(decal_mode("decal_spec_only"), 4);
+        assert_eq!(decal_mode("spec_decal.sps"), 4);
+        assert_eq!(decal_mode("decal"), 0);
     }
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {

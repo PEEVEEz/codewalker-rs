@@ -71,6 +71,9 @@ pub struct CacheStats {
 pub struct GameFileCache {
     shared: Arc<Shared>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    /// Archetypes of the project's ytyp files (`GameFileCache.projectArchetypes`): they win over
+    /// the game's archetypes of the same hash.
+    project_archetypes: RwLock<HashMap<u32, Arc<Archetype>>>,
 }
 
 fn size_factor(kind: FileKind) -> f32 {
@@ -269,6 +272,7 @@ impl GameFileCache {
         Self {
             shared,
             workers: Mutex::new(workers),
+            project_archetypes: RwLock::new(HashMap::new()),
         }
     }
 
@@ -353,9 +357,37 @@ impl GameFileCache {
         self.index().selected_dlc.clone()
     }
 
-    /// `GetArchetype`.
+    /// `GetArchetype`: the project's archetype first, then the game's.
     pub fn archetype(&self, hash: u32) -> Option<Arc<Archetype>> {
+        if let Some(a) = self.project_archetypes.read().get(&hash) {
+            return Some(a.clone());
+        }
         self.index().archetype(hash).cloned()
+    }
+
+    /// The archetype of the project's ytyp files with this hash, if there is one.
+    pub fn project_archetype(&self, hash: u32) -> Option<Arc<Archetype>> {
+        self.project_archetypes.read().get(&hash).cloned()
+    }
+
+    /// Replace the archetypes of the project's ytyp files (`AddProjectArchetype` /
+    /// `ClearProjectArchetypes`). Returns true when something changed.
+    pub fn set_project_archetypes(&self, list: Vec<Arc<Archetype>>) -> bool {
+        let map: HashMap<u32, Arc<Archetype>> = list
+            .into_iter()
+            .filter(|a| a.hash != 0)
+            .map(|a| (a.hash, a))
+            .collect();
+        let mut cur = self.project_archetypes.write();
+        let same = cur.len() == map.len()
+            && map
+                .iter()
+                .all(|(h, a)| cur.get(h).is_some_and(|b| Arc::ptr_eq(a, b)));
+        if same {
+            return false;
+        }
+        *cur = map;
+        true
     }
 
     /// `GetMapNode`.

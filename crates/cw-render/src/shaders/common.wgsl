@@ -180,10 +180,18 @@ fn gbuffer_out(base: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, vc0: vec4<f32>, 
 
 // A surface blended over the G-buffer with weight `alpha` (pipelines with gbuffer_blend_targets:
 // colour channels blended, alpha channels kept).
-fn gbuffer_blend(base: vec3<f32>, n: vec3<f32>, vc0: vec4<f32>, spec: f32, emissive: f32, alpha: f32) -> GBufferOut {
+//
+// The selection flag of the surface below is kept (the alpha channels are not written), so a
+// selected blended mesh shows its highlight in the albedo it blends in: the tint of the forward
+// shaders applied to the albedo.
+fn gbuffer_blend(base: vec3<f32>, n: vec3<f32>, vc0: vec4<f32>, spec: f32, emissive: f32, alpha: f32, selected: f32) -> GBufferOut {
     var o: GBufferOut;
     let a = clamp(alpha, 0.0, 1.0);
-    o.albedo = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+    var rgb = base;
+    if (selected > 0.5) {
+        rgb = selected_tint(rgb);
+    }
+    o.albedo = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), a);
     o.normal = vec4<f32>(oct_encode(n), emissive, a);
     o.params = vec4<f32>(vc0.r, vc0.g, spec, a);
     return o;

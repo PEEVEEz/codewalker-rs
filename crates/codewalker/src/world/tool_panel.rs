@@ -845,7 +845,7 @@ impl WorldView {
         ui.add_space(8.0);
         let mut mods = settings.enable_mods;
         if ui.checkbox(&mut mods, "Enable Mods").changed() {
-            if self.panel.project.has_project {
+            if self.panel.project.has_project || self.panel.project.window_open {
                 toasts.info("Please close the Project Window before changing mods or DLC.");
             } else {
                 settings.enable_mods = mods;
@@ -869,7 +869,7 @@ impl WorldView {
             }
         });
         if dlc_changed {
-            if self.panel.project.has_project {
+            if self.panel.project.has_project || self.panel.project.window_open {
                 toasts.info("Please close the Project Window before changing mods or DLC.");
             } else {
                 self.panel.opts.enable_dlc = dlc;

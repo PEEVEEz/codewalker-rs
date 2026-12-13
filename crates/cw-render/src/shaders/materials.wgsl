@@ -8,7 +8,7 @@
 struct Material {
     tint: vec4<f32>,
     // x: alpha test (pixels whose diffuse alpha is at or below it are discarded; < 0 = none),
-    // y: normal map mode (0 none, 1 rgb, 2 rg), zw unused
+    // y: normal map mode (0 none, 1 rgb, 2 rg), z: alpha blended mesh, w unused
     params: vec4<f32>,
 }
 
@@ -67,6 +67,9 @@ const F_LIVERY: u32 = 4096u;
 const F_DIRT: u32 = 8192u;
 const F_DIFFUSE2: u32 = 16384u;
 const F_BILLBOARD: u32 = 32768u;
+// BasicPS IsDecal 3 / 4 (decal_normal_only, mirror_decal, reflect_decal / decal_spec_only,
+// spec_decal): the forward shader leaves the vertex colour alpha alone
+const F_DECAL_ALT: u32 = 65536u;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -222,7 +225,7 @@ struct VSurface {
 }
 
 // Albedo, normal, specular and emissive of the fragment (forward and G-buffer outputs).
-fn variant_surface(in: VsOut, front: bool) -> VSurface {
+fn variant_surface(in: VsOut, front: bool, deferred: bool) -> VSurface {
     let fl = ext.flags.x;
     let kind_terrain = (fl & F_TERRAIN) != 0u;
 
@@ -324,7 +327,9 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
         let raw = vec4<f32>(srgb_encode(d.rgb), d.a);
         let m = ext.dirt_mask * raw;
         base = vec4<f32>(0.0, 0.0, 0.0, clamp(m.r + m.g + m.b + m.a, 0.0, 1.0));
-    } else if ((fl & F_DECAL) != 0u) {
+    } else if (((fl & F_DECAL) != 0u || mtl.params.z > 0.5) && ((fl & F_DECAL_ALT) == 0u || deferred)) {
+        // BasicPS `if (IsDecal == 1) c.a *= Colour0.a` (BasicPS_Deferred: also IsDecal >= 3); the
+        // alpha blended and glass buckets draw with DecalMode too
         base.a = base.a * in.colour.a;
     }
 
@@ -369,7 +374,7 @@ fn variant_surface(in: VsOut, front: bool) -> VSurface {
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let s = variant_surface(in, front);
+    let s = variant_surface(in, front, false);
     // (the vertex normals view samples no texture: no alpha test)
     if (s.cut && g.params.x < 1.5) {
         discard;
@@ -397,7 +402,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
 // Deferred shading: the opaque / cutout variant surface into the G-buffer (deferred.rs).
 @fragment
 fn fs_gbuffer(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
-    let s = variant_surface(in, front);
+    let s = variant_surface(in, front, true);
     let geo = normalize(in.normal);
     if (g.params.x > 1.5) {
         // vertex normals view (BasicPS_Deferred / TerrainPS_Deferred RenderMode 1: no texture,
@@ -414,17 +419,19 @@ fn fs_gbuffer(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
 // G-buffer by its alpha (CodeWalker's decal, alpha and glass batches, BasicPS_Deferred).
 @fragment
 fn fs_gbuffer_blend(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut {
-    let s = variant_surface(in, front);
+    let s = variant_surface(in, front, true);
     if (g.params.x > 1.5) {
         let geo = normalize(in.normal);
         var a = in.colour.a;
         if ((ext.flags.x & F_DIRT) != 0u) {
             a = 1.0;
         }
-        return gbuffer_blend(normals_colour(geo), select(-geo, geo, front), s.vc0, 0.0, 0.0, a);
+        return gbuffer_blend(normals_colour(geo), select(-geo, geo, front), s.vc0, 0.0, 0.0, a, in.selected);
     }
     if (s.cut) {
         discard;
     }
-    return gbuffer_blend(s.base.rgb, s.n, s.vc0, s.spec, s.emissive, s.base.a);
+    // decal_normal_only / decal_spec_only (BasicPS_Deferred IsDecal 3 / 4) write one G-buffer
+    // target only: the pipeline's write masks keep the others (see gbuffer_decal_targets)
+    return gbuffer_blend(s.base.rgb, s.n, s.vc0, s.spec, s.emissive, s.base.a, in.selected);
 }

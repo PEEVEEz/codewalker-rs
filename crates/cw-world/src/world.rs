@@ -719,6 +719,9 @@ impl World {
         let Some(arch) = &node.archetype else {
             return;
         };
+        // the project's ytyp wins, so its edits of the interior show
+        let project_arch = self.cache.project_archetype(arch.hash);
+        let arch = project_arch.as_ref().unwrap_or(arch);
         let Some(mlo) = arch.mlo() else {
             return;
         };
@@ -746,7 +749,7 @@ impl World {
             }
         }
         for (i, d) in defs {
-            let Some(ia) = self.index.archetype(d.archetype_name).cloned() else {
+            let Some(ia) = self.cache.archetype(d.archetype_name) else {
                 continue;
             };
             if !final_render_ok(&ia, d.flags, opts) {

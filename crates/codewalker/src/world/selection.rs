@@ -21,7 +21,10 @@ use std::sync::Arc;
 
 use cw_core::JenkIndex;
 use cw_render::{Aabb, Instance, ModelId, Ray, Scene};
+use cw_resource::bounds::Bounds;
 use cw_resource::drawable::DrawableBase;
+use cw_world::collision::{CollisionMesh, collect_collision_tris_ids};
+use cw_world::collision_edit as ce;
 use cw_world::{DrawableRef, GameFileCache, VisibleEntity, World};
 use glam::{Mat4, Quat, Vec3};
 
@@ -188,12 +191,30 @@ pub enum ItemRef {
         /// Entity index.
         index: usize,
     },
-    /// A collision triangle.
-    CollisionTri {
-        /// Ybn name hash.
-        bounds: u32,
-        /// Triangle index in the streamed mesh.
-        tri: usize,
+    /// A collision polygon (`MapSelection.CollisionPoly`).
+    CollisionPoly {
+        /// Name hash of the ybn.
+        ybn: u32,
+        /// Bounds inside the ybn: 0 is the root, `i + 1` the child `i` of a composite root.
+        child: usize,
+        /// Polygon index in the geometry.
+        poly: usize,
+    },
+    /// A collision bounds (`MapSelection.CollisionBounds`): primitives and project selections.
+    CollisionBounds {
+        /// Name hash of the ybn.
+        ybn: u32,
+        /// Bounds inside the ybn.
+        child: usize,
+    },
+    /// A vertex of a collision geometry (`MapSelection.CollisionVertex`).
+    CollisionVertex {
+        /// Name hash of the ybn.
+        ybn: u32,
+        /// Bounds inside the ybn.
+        child: usize,
+        /// Vertex index in the geometry.
+        vertex: usize,
     },
     /// A navmesh polygon.
     NavPoly {
@@ -207,6 +228,13 @@ pub enum ItemRef {
         /// Grid cell.
         cell: (i32, i32),
         /// Point index.
+        index: usize,
+    },
+    /// A navmesh portal (`MapSelection.NavPortal`).
+    NavPortal {
+        /// Grid cell.
+        cell: (i32, i32),
+        /// Portal index.
         index: usize,
     },
     /// A path node.
@@ -733,28 +761,109 @@ pub fn pick_entity(c: &PickCtx, tc: &mut TriCache) -> Option<Hit> {
     })
 }
 
+/// The bounds of a ybn the world shows: the project's ybn replaces the game's of the same name
+/// (`ProjectForm.GetVisibleYbns`).
+pub fn ybn_bounds(frame: &OverlayFrame, cache: &GameFileCache, name: u32) -> Option<Arc<Bounds>> {
+    if let Some(p) = &frame.project
+        && let Some(y) = p.world_items.ybns.iter().find(|y| y.name == name)
+    {
+        return Some(y.bounds.clone());
+    }
+    match cache.request_ybn(name) {
+        cw_world::LoadState::Loaded(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// `(ybn, bounds pointer, bounds of each triangle)` of the meshes picked lately.
+type TriIds = Vec<(u32, usize, Arc<Vec<u16>>)>;
+
+static TRI_IDS: parking_lot::Mutex<TriIds> = parking_lot::Mutex::new(Vec::new());
+
+/// The bounds each triangle of the mesh of `b` belongs to (see `collect_collision_tris_ids`).
+fn tri_ids(name: u32, b: &Arc<Bounds>) -> Arc<Vec<u16>> {
+    let key = Arc::as_ptr(b) as usize;
+    let mut g = TRI_IDS.lock();
+    if let Some((_, _, ids)) = g.iter().find(|(n, p, _)| *n == name && *p == key) {
+        return ids.clone();
+    }
+    let mut tris = Vec::new();
+    let mut ids = Vec::new();
+    collect_collision_tris_ids(b, Mat4::IDENTITY, &mut tris, &mut ids);
+    let ids = Arc::new(ids);
+    if g.len() >= 8 {
+        g.remove(0);
+    }
+    g.push((name, key, ids.clone()));
+    ids
+}
+
+/// Distance within which a hit selects the nearest vertex of the polygon instead
+/// (`UpdateCollisionFromRayHit`: `vertexDist = 0.1f`).
+const COLLISION_VERTEX_DIST: f32 = 0.1;
+
 fn pick_collision(c: &PickCtx) -> Option<Hit> {
-    let mut best: Option<Hit> = None;
+    let mut best: Option<(f32, usize, &Arc<CollisionMesh>)> = None;
     for m in &c.frame.collision {
         let b = Aabb::new(m.min, m.max);
         if !b.is_valid() || b.ray_intersect(&c.ray).is_none() {
             continue;
         }
         if let Some((t, i)) = m.raycast(c.ray.origin, c.ray.dir, f32::MAX)
-            && best.as_ref().is_none_or(|h| t < h.t)
+            && best.is_none_or(|(bt, ..)| t < bt)
         {
-            best = Some(Hit {
-                item: ItemRef::CollisionTri {
-                    bounds: m.name,
-                    tri: i,
-                },
-                t,
-                point: c.ray.at(t),
-                outline: m.tris[i].v.to_vec(),
-            });
+            best = Some((t, i, m));
         }
     }
-    best
+    let (t, i, m) = best?;
+    let root = ybn_bounds(c.frame, c.cache, m.name)?;
+    let point = c.ray.at(t);
+    let (item, outline) = collision_item(m, i, &root, point)?;
+    Some(Hit {
+        item,
+        t,
+        point,
+        outline,
+    })
+}
+
+/// What a ray hit on triangle `i` of the mesh selects (`UpdateCollisionFromRayHit`): the nearest
+/// vertex when it is close, else the polygon; primitives select their bounds.
+fn collision_item(
+    m: &CollisionMesh,
+    i: usize,
+    root: &Arc<Bounds>,
+    point: Vec3,
+) -> Option<(ItemRef, Vec<Vec3>)> {
+    let tri = m.tris.get(i)?;
+    let ids = tri_ids(m.name, root);
+    if ids.len() != m.tris.len() {
+        return None; // the mesh and the bounds are not the same version: wait for the next frame
+    }
+    let child = ids[i] as usize;
+    let b = ce::bounds_ref(root, child)?;
+    if tri.poly == u32::MAX {
+        return Some((ItemRef::CollisionBounds { ybn: m.name, child }, Vec::new()));
+    }
+    let poly = tri.poly as usize;
+    Some(match ce::nearest_vertex(b, poly, point) {
+        Some((vertex, d)) if d < COLLISION_VERTEX_DIST => (
+            ItemRef::CollisionVertex {
+                ybn: m.name,
+                child,
+                vertex,
+            },
+            Vec::new(),
+        ),
+        _ => (
+            ItemRef::CollisionPoly {
+                ybn: m.name,
+                child,
+                poly,
+            },
+            tri.v.to_vec(),
+        ),
+    })
 }
 
 fn pick_navmesh(c: &PickCtx, with_points: bool) -> Option<Hit> {
@@ -794,6 +903,22 @@ fn pick_navmesh(c: &PickCtx, with_points: bool) -> Option<Hit> {
                         },
                         t,
                         point: p.position,
+                        outline: Vec::new(),
+                    });
+                }
+            }
+            // portals are picked like points, at their `Position` (`PositionFrom`)
+            for (i, p) in f.portals.iter().enumerate() {
+                let (d, t) = point_ray_distance(&c.ray, p.position_from);
+                if d < c.tolerance(t * c.ray.dir.length()) && best.as_ref().is_none_or(|h| t < h.t)
+                {
+                    best = Some(Hit {
+                        item: ItemRef::NavPortal {
+                            cell: *cell,
+                            index: i,
+                        },
+                        t,
+                        point: p.position_from,
                         outline: Vec::new(),
                     });
                 }
@@ -1810,35 +1935,116 @@ pub fn describe(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
                 sections: vec![sec("Mlo Instance", rows)],
             })
         }
-        ItemRef::CollisionTri { bounds, tri } => {
-            let m = d.frame.collision.iter().find(|m| m.name == *bounds)?;
-            let t = m.tris.get(*tri)?;
-            let c = (t.v[0] + t.v[1] + t.v[2]) / 3.0;
-            let n = t.normal();
+        ItemRef::CollisionPoly { ybn, child, poly } => {
+            let root = ybn_bounds(d.frame, d.cache, *ybn)?;
+            let b = ce::bounds_ref(&root, *child)?;
+            let v = ce::poly_world(b, *poly)?;
+            let pose = ce::poly_pose(v);
+            let g = b.geometry()?;
+            let mat = g.material(*poly);
+            let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize_or_zero();
             Some(SelectedItem {
                 item: item.clone(),
-                name: format!("{} / poly {}", hn(*bounds), t.poly),
+                name: format!("{} / poly {}", hn(*ybn), poly),
                 transform: Transform {
-                    position: c,
-                    rotation: Quat::IDENTITY,
-                    scale: Vec3::ONE,
+                    position: pose.position,
+                    rotation: pose.rotation,
+                    scale: pose.scale,
                 },
-                caps: Caps::default(),
+                caps: Caps {
+                    translate: true,
+                    rotate: true,
+                    scale: true,
+                },
                 local_box: None,
-                outline: t.v.to_vec(),
-                sphere: (c, 1.0),
+                outline: v.to_vec(),
+                sphere: (pose.position, 1.0),
                 sections: vec![sec(
                     "Collision",
                     vec![
-                        r("Bounds", hn(*bounds)),
-                        r("Polygon", t.poly.to_string()),
-                        r("Material type", t.material.to_string()),
-                        r("Material name", (d.material_name)(t.material)),
-                        r("Vertex 1", f3(t.v[0])),
-                        r("Vertex 2", f3(t.v[1])),
-                        r("Vertex 3", f3(t.v[2])),
+                        r("Ybn", hn(*ybn)),
+                        r("Bounds", child.to_string()),
+                        r("Polygon", poly.to_string()),
+                        r("Material type", mat.material_type().to_string()),
+                        r("Material name", (d.material_name)(mat.material_type())),
+                        r("Vertex 1", f3(v[0])),
+                        r("Vertex 2", f3(v[1])),
+                        r("Vertex 3", f3(v[2])),
                         r("Normal", f3(n)),
-                        r("Triangles in bounds", m.tris.len().to_string()),
+                        r("Polygons in bounds", g.polygons.len().to_string()),
+                    ],
+                )],
+            })
+        }
+        ItemRef::CollisionVertex { ybn, child, vertex } => {
+            let root = ybn_bounds(d.frame, d.cache, *ybn)?;
+            let b = ce::bounds_ref(&root, *child)?;
+            let p = ce::vertex_world(b, *vertex)?;
+            Some(SelectedItem {
+                item: item.clone(),
+                name: format!("{} / vertex {}", hn(*ybn), vertex),
+                transform: Transform {
+                    position: p,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                },
+                // `SetRotation` does nothing for a vertex, and a vertex has no scale
+                caps: Caps {
+                    translate: true,
+                    rotate: false,
+                    scale: false,
+                },
+                local_box: Some((Vec3::splat(-0.1), Vec3::splat(0.1))),
+                outline: Vec::new(),
+                sphere: (p, 0.5),
+                sections: vec![sec(
+                    "Collision vertex",
+                    vec![
+                        r("Ybn", hn(*ybn)),
+                        r("Bounds", child.to_string()),
+                        r("Vertex", vertex.to_string()),
+                        r("Position", f3(p)),
+                    ],
+                )],
+            })
+        }
+        ItemRef::CollisionBounds { ybn, child } => {
+            let root = ybn_bounds(d.frame, d.cache, *ybn)?;
+            let b = ce::bounds_ref(&root, *child)?;
+            let pose = ce::bounds_pose(b);
+            let (lo, hi) = (b.box_min, b.box_max);
+            let valid = lo.cmple(hi).all();
+            Some(SelectedItem {
+                item: item.clone(),
+                name: format!("{} / bounds {}", hn(*ybn), child),
+                transform: Transform {
+                    position: pose.position,
+                    rotation: pose.rotation,
+                    scale: pose.scale,
+                },
+                caps: Caps {
+                    translate: true,
+                    rotate: true,
+                    scale: true,
+                },
+                local_box: valid.then_some((lo, hi)),
+                outline: Vec::new(),
+                sphere: (
+                    b.transform.transform_point3(b.box_center),
+                    (hi - lo).length().max(1.0) * 0.5,
+                ),
+                sections: vec![sec(
+                    "Collision bounds",
+                    vec![
+                        r("Ybn", hn(*ybn)),
+                        r("Bounds", child.to_string()),
+                        r("Type", format!("{:?}", b.bounds_type)),
+                        r("Box min", f3(lo)),
+                        r("Box max", f3(hi)),
+                        r("Margin", format!("{:.4}", b.margin)),
+                        r("Sphere radius", format!("{:.3}", b.sphere_radius)),
+                        r("Volume", format!("{:.3}", b.volume)),
+                        r("Position", f3(pose.position)),
                     ],
                 )],
             })
@@ -1846,7 +2052,11 @@ pub fn describe(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
         ItemRef::NavPoly { cell, poly } => {
             let (_, f) = d.frame.ynvs.iter().find(|(c, _)| c == cell)?;
             let p = f.polys.get(*poly)?;
-            let c = p.centroid();
+            // `YnvPoly.Position` is what the widget moves (`NavPoly.SetPosition`)
+            let c = d
+                .edits
+                .get(item)
+                .map_or_else(|| p.centroid(), |t| t.position);
             Some(SelectedItem {
                 item: item.clone(),
                 name: format!("Nav poly {poly} ({}, {})", cell.0, cell.1),
@@ -1855,7 +2065,12 @@ pub fn describe(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
                     rotation: Quat::IDENTITY,
                     scale: Vec3::ONE,
                 },
-                caps: Caps::default(),
+                // `WidgetAxis.XYZ`, position only
+                caps: Caps {
+                    translate: true,
+                    rotate: false,
+                    scale: false,
+                },
                 local_box: None,
                 outline: p.vertices.clone(),
                 sphere: (c, 2.0),
@@ -1908,6 +2123,43 @@ pub fn describe(item: &ItemRef, d: &DescribeCtx) -> Option<SelectedItem> {
                         r("Cell", format!("{}, {}", cell.0, cell.1)),
                         r("Index", index.to_string()),
                         r("Position", f3(p.position)),
+                    ],
+                )],
+            })
+        }
+        ItemRef::NavPortal { cell, index } => {
+            let (_, f) = d.frame.ynvs.iter().find(|(c, _)| c == cell)?;
+            let p = f.portals.get(*index)?;
+            // `YnvPortal.Orientation`: the angle byte around Z
+            let rot = Quat::from_rotation_z(std::f32::consts::TAU * f32::from(p.raw.angle) / 255.0);
+            Some(SelectedItem {
+                item: item.clone(),
+                name: format!("Nav portal {index}"),
+                transform: Transform {
+                    position: p.position_from,
+                    rotation: rot,
+                    scale: Vec3::ONE,
+                },
+                // `WidgetAxis.Z`
+                caps: Caps {
+                    translate: true,
+                    rotate: true,
+                    scale: false,
+                },
+                local_box: None,
+                outline: vec![],
+                sphere: (p.position_from, 1.0),
+                sections: vec![sec(
+                    "Nav Portal",
+                    vec![
+                        r("Cell", format!("{}, {}", cell.0, cell.1)),
+                        r("Index", index.to_string()),
+                        r("Type", p.raw.ty.to_string()),
+                        r("Angle", p.raw.angle.to_string()),
+                        r("Position from", f3(p.position_from)),
+                        r("Position to", f3(p.position_to)),
+                        r("Poly from", p.raw.poly_id_from1.to_string()),
+                        r("Poly to", p.raw.poly_id_to1.to_string()),
                     ],
                 )],
             })
@@ -3239,10 +3491,12 @@ impl SelectionState {
         }
         // `CanCopyPaste` is true for navmesh polys and points, but `NewNavPoly` / `NewNavPoint` are
         // TODO stubs that return null: `SelectObject(null)` deselects
-        if refs
-            .iter()
-            .all(|r| matches!(r, ItemRef::NavPoly { .. } | ItemRef::NavPoint { .. }))
-        {
+        if refs.iter().all(|r| {
+            matches!(
+                r,
+                ItemRef::NavPoly { .. } | ItemRef::NavPoint { .. } | ItemRef::NavPortal { .. }
+            )
+        }) {
             self.clone_message = Some("Clone: navmesh items cannot be copied".into());
             self.clear();
             return false;
@@ -3357,6 +3611,11 @@ impl SelectionState {
                     (b != t).then(|| (item.clone(), *b, *t))
                 })
                 .collect();
+            // `NavPoly` has no undo step in CodeWalker ("todo...")
+            let changed: Vec<_> = changed
+                .into_iter()
+                .filter(|(i, ..)| !matches!(i, ItemRef::NavPoly { .. }))
+                .collect();
             if !changed.is_empty() {
                 let what = match self.widget.mode {
                     WidgetMode::Rotation => "Rotation",
@@ -3437,6 +3696,13 @@ impl SelectionState {
             let before = si.transform;
             si.transform = t;
             si.sphere.0 += t.position - before.position;
+            if matches!(si.item, ItemRef::CollisionPoly { .. }) && !si.outline.is_empty() {
+                // the outline follows the widget while the mesh waits for the release
+                let delta = t.matrix() * before.matrix().inverse();
+                for p in &mut si.outline {
+                    *p = delta.transform_point3(*p);
+                }
+            }
             self.edits.insert(item.clone(), t);
             lasts.push((item.clone(), t));
             self.pending.push(TransformEdit {
@@ -3538,6 +3804,8 @@ pub fn can_clone(r: &ItemRef) -> bool {
             | ItemRef::ScenarioEntityPoint { .. }
             | ItemRef::ScenarioNode { .. }
             | ItemRef::Audio { .. }
+            | ItemRef::CollisionPoly { .. }
+            | ItemRef::CollisionBounds { .. }
     )
 }
 
@@ -3898,9 +4166,13 @@ mod tests {
         s.sel.items = vec![nav];
         assert!(!s.begin_clone());
         assert!(s.sel.is_empty() && s.drag.is_none() && s.take_clone_request().is_none());
-        // a collision triangle cannot be copied: a normal drag starts
+        // a collision vertex cannot be copied (`CanCopyPaste`): a normal drag starts
         let mut it = entity_item(0, 0.0);
-        it.item = ItemRef::CollisionTri { bounds: 1, tri: 0 };
+        it.item = ItemRef::CollisionVertex {
+            ybn: 1,
+            child: 0,
+            vertex: 0,
+        };
         s.sel.items = vec![it];
         s.sync_widget();
         assert!(s.begin_clone());
@@ -3912,6 +4184,12 @@ mod tests {
         assert!(s.begin_clone());
         assert!(s.clone_pending());
         assert!(can_clone(&ItemRef::TrainNode { track: 0, node: 0 }));
+        assert!(can_clone(&ItemRef::CollisionPoly {
+            ybn: 1,
+            child: 1,
+            poly: 0
+        }));
+        assert!(can_clone(&ItemRef::CollisionBounds { ybn: 1, child: 1 }));
         assert!(can_clone(&ItemRef::ScenarioEntityPoint {
             region: 1,
             entity: 0,
@@ -4049,5 +4327,124 @@ mod tests {
         assert!(s.undo_redo(true));
         assert_eq!(s.sel.items[0].transform.position, Vec3::Z * 10.0);
         assert!(!s.undo_redo(true));
+    }
+
+    fn coll_root() -> Arc<Bounds> {
+        use cw_resource::bounds::{
+            BoundComposite, BoundGeometry, BoundPolygon, BoundPolygonTriangle, BoundsData,
+            BoundsType,
+        };
+        let mut g = BoundGeometry {
+            vertices: vec![Vec3::ZERO, Vec3::X * 4.0, Vec3::Y * 4.0],
+            ..Default::default()
+        };
+        g.polygons
+            .push(BoundPolygon::Triangle(BoundPolygonTriangle {
+                tri_area: 8.0,
+                tri_index: [0, 1, 2],
+                edge_index: [0xFFFF; 3],
+            }));
+        g.polygon_material_indices = vec![0];
+        g.materials = vec![Default::default()];
+        let child = cw_resource::bounds_write::new_bounds(
+            BoundsType::Geometry,
+            BoundsData::Geometry(Box::new(g)),
+        );
+        let mut c = BoundComposite::default();
+        c.children.push(Some(child));
+        Arc::new(cw_resource::bounds_write::new_bounds(
+            BoundsType::Composite,
+            BoundsData::Composite(Box::new(c)),
+        ))
+    }
+
+    #[test]
+    fn a_collision_hit_selects_the_poly_or_a_close_vertex() {
+        let root = coll_root();
+        let m = CollisionMesh::from_bounds(7, &root);
+        assert_eq!(m.tris.len(), 1);
+        // the middle of the triangle: the polygon with its outline
+        let (item, outline) = collision_item(&m, 0, &root, Vec3::new(1.0, 1.0, 0.0)).unwrap();
+        assert_eq!(
+            item,
+            ItemRef::CollisionPoly {
+                ybn: 7,
+                child: 1,
+                poly: 0
+            }
+        );
+        assert_eq!(outline.len(), 3);
+        // within 0.1 of a corner: the vertex (CodeWalker's `vertexDist`)
+        let (item, _) = collision_item(&m, 0, &root, Vec3::new(3.95, 0.02, 0.0)).unwrap();
+        assert_eq!(
+            item,
+            ItemRef::CollisionVertex {
+                ybn: 7,
+                child: 1,
+                vertex: 1
+            }
+        );
+        // a mesh of another version is not trusted
+        let other = Arc::new(CollisionMesh {
+            name: 7,
+            tris: Vec::new(),
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        });
+        assert!(collision_item(&other, 0, &root, Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn the_poly_outline_follows_a_drag_and_navpoly_has_no_undo_step() {
+        let mut s = SelectionState::default();
+        let mut poly = entity_item(0, 0.0);
+        poly.item = ItemRef::CollisionPoly {
+            ybn: 1,
+            child: 1,
+            poly: 0,
+        };
+        poly.outline = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        poly.caps = Caps {
+            translate: true,
+            rotate: true,
+            scale: true,
+        };
+        s.sel.items = vec![poly];
+        s.sync_widget();
+        s.begin_drag();
+        s.apply_change(WidgetChange::Position {
+            old: Vec3::ZERO,
+            new: Vec3::new(0.0, 0.0, 3.0),
+        });
+        let o = &s.sel.items[0].outline;
+        assert!((o[1] - Vec3::new(1.0, 0.0, 3.0)).length() < 1e-5);
+        s.end_drag();
+        assert_eq!(s.undo.len(), 1);
+        // a navmesh poly moves, but CodeWalker has no undo step for it
+        let mut nav = entity_item(0, 0.0);
+        nav.item = ItemRef::NavPoly {
+            cell: (1, 1),
+            poly: 0,
+        };
+        nav.caps = Caps {
+            translate: true,
+            rotate: false,
+            scale: false,
+        };
+        s.sel.items = vec![nav];
+        s.sync_widget();
+        s.begin_drag();
+        s.apply_change(WidgetChange::Position {
+            old: Vec3::ZERO,
+            new: Vec3::new(2.0, 0.0, 0.0),
+        });
+        s.end_drag();
+        assert_eq!(s.undo.len(), 1);
+        let edits = s.take_edits();
+        assert!(
+            edits.iter().any(|e| e.finished
+                && matches!(e.item, ItemRef::NavPoly { .. })
+                && e.step.is_none())
+        );
     }
 }

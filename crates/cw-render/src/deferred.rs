@@ -149,6 +149,34 @@ pub(crate) fn gbuffer_blend_targets() -> [Option<wgpu::ColorTargetState>; 3] {
     })
 }
 
+/// Colour targets of the blended G-buffer pipelines of `BasicPS_Deferred`'s decal modes 3
+/// (`decal_normal_only`, `mirror_decal`, `reflect_decal`: `a.xzw = 0`, only the normal target is
+/// blended in) and 4 (`decal_spec_only`, `spec_decal`: `a.xyw = 0`, only the specular): the
+/// targets they do not write have no write mask, and the normal target keeps its emissive
+/// channel (blue), the specular target everything but the specular intensity (blue).
+pub(crate) fn gbuffer_decal_targets(mode: u8) -> [Option<wgpu::ColorTargetState>; 3] {
+    let mut t = gbuffer_blend_targets();
+    let masks = if mode == 3 {
+        [
+            wgpu::ColorWrites::empty(),
+            wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+            wgpu::ColorWrites::empty(),
+        ]
+    } else {
+        [
+            wgpu::ColorWrites::empty(),
+            wgpu::ColorWrites::empty(),
+            wgpu::ColorWrites::BLUE,
+        ]
+    };
+    for (target, mask) in t.iter_mut().zip(masks) {
+        if let Some(target) = target {
+            target.write_mask = mask;
+        }
+    }
+    t
+}
+
 /// Colour targets of the alpha to coverage pipelines (grass): written like an opaque surface on
 /// the covered samples, except the albedo alpha (the coverage alpha, not the selection flag).
 pub(crate) fn gbuffer_coverage_targets() -> [Option<wgpu::ColorTargetState>; 3] {

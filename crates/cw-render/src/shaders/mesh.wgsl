@@ -3,7 +3,7 @@
 struct Material {
     tint: vec4<f32>,
     // x: alpha test (pixels whose diffuse alpha is at or below it are discarded; < 0 = none),
-    // y: normal map mode (0 none, 1 rgb, 2 rg), zw unused
+    // y: normal map mode (0 none, 1 rgb, 2 rg), z: alpha blended mesh, w unused
     params: vec4<f32>,
 }
 
@@ -89,7 +89,12 @@ fn mesh_surface(in: VsOut, front: bool) -> Surface {
         albedo = vec4<f32>(0.7, 0.7, 0.7, 1.0);
     }
     // vertex colour 0 is baked ambient occlusion (ambient_light), not an albedo tint
-    let base = albedo * mtl.tint * in.tint;
+    var base = albedo * mtl.tint * in.tint;
+    // the blended buckets draw with CodeWalker's DecalMode (BasicPS IsDecal 1): the alpha is
+    // multiplied by the vertex colour alpha
+    if (mtl.params.z > 0.5) {
+        base.a = base.a * in.colour.a;
+    }
 
     var n = normalize(in.normal);
     if (!front) {
@@ -164,7 +169,7 @@ fn fs_gbuffer_blend(in: VsOut, @builtin(front_facing) front: bool) -> GBufferOut
     let s = mesh_surface(in, front);
     if (g.params.x > 1.5) {
         let geo = normalize(in.normal);
-        return gbuffer_blend(normals_colour(geo), select(-geo, geo, front), in.colour, 0.0, 0.0, in.colour.a);
+        return gbuffer_blend(normals_colour(geo), select(-geo, geo, front), in.colour, 0.0, 0.0, in.colour.a, in.selected);
     }
-    return gbuffer_blend(s.base.rgb, s.n, in.colour, 0.0, 0.0, s.base.a);
+    return gbuffer_blend(s.base.rgb, s.n, in.colour, 0.0, 0.0, s.base.a, in.selected);
 }
