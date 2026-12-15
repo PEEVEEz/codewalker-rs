@@ -18,6 +18,7 @@ use super::snap::SnapMode;
 use super::tool_panel::{OptionsTab, Tab};
 use super::widget::WidgetMode;
 use crate::project::cwproj::ProjectFileKind;
+use crate::ui_icons::{icon, ph};
 
 /// What the project window should do for a toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,13 +124,102 @@ pub const COMBO_MODES: [(&str, SelectionMode); 18] = [
     ("Occlusion", SelectionMode::Occlusion),
 ];
 
-fn small_split(ui: &mut egui::Ui, add_menu: impl FnOnce(&mut egui::Ui)) {
-    // the drop-down half of a split button
-    ui.menu_button("v", add_menu);
+/// Size of a toolbar icon.
+const ICON: f32 = 16.0;
+/// Size of a toolbar button.
+const BUTTON: egui::Vec2 = egui::vec2(26.0, 24.0);
+/// Width of the drop-down half of a split button.
+const CARET_W: f32 = 13.0;
+
+/// The icon CodeWalker's Select button shows for each selection mode.
+fn mode_icon(m: SelectionMode) -> &'static str {
+    match m {
+        SelectionMode::Entity => ph::CUBE,
+        SelectionMode::EntityExtension => ph::PUZZLE_PIECE,
+        SelectionMode::ArchetypeExtension => ph::BLUEPRINT,
+        SelectionMode::TimeCycleModifier => ph::CLOUD_SUN,
+        SelectionMode::CarGenerator => ph::CAR,
+        SelectionMode::Grass => ph::PLANT,
+        SelectionMode::WaterQuad => ph::WAVES,
+        SelectionMode::CalmingQuad => ph::DROP,
+        SelectionMode::WaveQuad => ph::WAVE_SINE,
+        SelectionMode::Collision => ph::CUBE_TRANSPARENT,
+        SelectionMode::NavMesh => ph::POLYGON,
+        SelectionMode::Path => ph::PATH,
+        SelectionMode::TrainTrack => ph::TRAIN,
+        SelectionMode::LodLights => ph::LIGHTBULB,
+        SelectionMode::MloInstance => ph::HOUSE,
+        SelectionMode::Scenario => ph::PERSON,
+        SelectionMode::Audio => ph::SPEAKER_HIGH,
+        SelectionMode::Occlusion => ph::EYE_SLASH,
+        SelectionMode::PopZone => ph::USERS_THREE,
+        SelectionMode::Heightmap => ph::MOUNTAINS,
+        SelectionMode::Watermap => ph::DROP_HALF,
+    }
+}
+
+fn snap_icon(m: SnapMode) -> &'static str {
+    match m {
+        SnapMode::Grid => ph::GRID_FOUR,
+        SnapMode::Hybrid => ph::MAGNET,
+        SnapMode::Ground | SnapMode::None => ph::ARROW_LINE_DOWN,
+    }
+}
+
+fn camera_icon(m: ProjectionMode) -> &'static str {
+    match m {
+        ProjectionMode::Perspective => ph::VIDEO_CAMERA,
+        ProjectionMode::MapView => ph::MAP_TRIFOLD,
+        ProjectionMode::Orthographic => ph::CUBE_FOCUS,
+    }
+}
+
+/// A toolbar button: an icon, flat until hovered, framed while `selected` (checked).
+fn tool_button(glyph: &str, selected: bool) -> egui::Button<'static> {
+    egui::Button::selectable(selected, icon(glyph, ICON)).min_size(BUTTON)
+}
+
+/// An entry of a drop-down menu: icon and label.
+fn menu_item(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool {
+    ui.add(egui::Button::selectable(
+        selected,
+        (icon(glyph, 14.0), egui::RichText::new(label)),
+    ))
+    .clicked()
+}
+
+/// A menu entry without an icon.
+fn menu_text(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    ui.add(egui::Button::selectable(selected, label)).clicked()
 }
 
 fn tip(r: egui::Response, text: &str) -> egui::Response {
     r.on_hover_text(text).on_disabled_hover_text(text)
+}
+
+/// A CodeWalker split button: the icon button and its drop-down arrow, side by side. Returns the
+/// icon button's response.
+fn split_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    button: egui::Button<'static>,
+    hover: &str,
+    menu: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let r = tip(ui.add(button), hover);
+        let caret = egui::Button::new(icon(ph::CARET_DOWN, 10.0))
+            .frame_when_inactive(false)
+            .min_size(egui::vec2(CARET_W, BUTTON.y));
+        egui::containers::menu::MenuButton::from_button(caret).ui(ui, menu);
+        r
+    })
+    .inner
+}
+
+fn separator(ui: &mut egui::Ui) {
+    ui.add(egui::Separator::default().vertical().spacing(8.0));
 }
 
 impl WorldView {
@@ -146,11 +236,12 @@ impl WorldView {
             .order(egui::Order::Middle)
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .inner_margin(egui::Margin::same(3))
+                    .inner_margin(egui::Margin::symmetric(4, 3))
                     .show(ui, |ui| {
                         ui.set_max_width((rect.width() - 24.0).max(200.0));
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().item_spacing = egui::vec2(1.0, 2.0);
+                            ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
                             self.toolbar_items(ui, settings);
                         });
                     });
@@ -158,132 +249,163 @@ impl WorldView {
     }
 
     fn toolbar_items(&mut self, ui: &mut egui::Ui, settings: &mut crate::settings::Settings) {
+        use super::keybindings::Binding;
         let ready = matches!(self.state, super::State::Ready { .. });
         let kb = self.input.bindings().clone();
-        let key = |b: super::keybindings::Binding| key_to_winforms(kb.get(b));
+        let key = |b: Binding| key_to_winforms(kb.get(b));
         let ps = self.panel.project.clone();
 
         // ---- New, Open, Save, Save All
-        tip(
-            ui.add_enabled(ready, egui::Button::new("New")),
+        if split_button(
+            ui,
+            ready,
+            tool_button(ph::FILE_PLUS, false),
             "New... (Ctrl+N)",
-        )
-        .clicked()
-        .then(|| self.panel.commands.push(ToolbarCommand::New));
-        ui.add_enabled_ui(ready, |ui| {
-            small_split(ui, |ui| {
+            |ui| {
                 let items = [
-                    ("New Project", ToolbarCommand::NewProject),
                     (
+                        ph::FOLDER_SIMPLE_PLUS,
+                        "New Project",
+                        ToolbarCommand::NewProject,
+                    ),
+                    (
+                        ph::MAP_TRIFOLD,
                         "New Ymap File",
                         ToolbarCommand::NewFile(ProjectFileKind::Ymap),
                     ),
                     (
+                        ph::BLUEPRINT,
                         "New Ytyp File",
                         ToolbarCommand::NewFile(ProjectFileKind::Ytyp),
                     ),
                     (
+                        ph::CUBE_TRANSPARENT,
                         "New Ybn File",
                         ToolbarCommand::NewFile(ProjectFileKind::Ybn),
                     ),
                     (
+                        ph::PATH,
                         "New Ynd File",
                         ToolbarCommand::NewFile(ProjectFileKind::Ynd),
                     ),
                     (
+                        ph::TRAIN,
                         "New Trains File",
                         ToolbarCommand::NewFile(ProjectFileKind::Trains),
                     ),
                     (
+                        ph::PERSON,
                         "New Scenario File",
                         ToolbarCommand::NewFile(ProjectFileKind::Scenario),
                     ),
                 ];
-                for (l, c) in items {
-                    if ui.button(l).clicked() {
+                for (i, l, c) in items {
+                    if menu_item(ui, i, l, false) {
                         self.panel.commands.push(c);
                         ui.close();
                     }
                 }
-            });
-        });
-        tip(
-            ui.add_enabled(ready, egui::Button::new("Open")),
-            "Open... (Ctrl+O)",
+            },
         )
         .clicked()
-        .then(|| self.panel.commands.push(ToolbarCommand::Open));
-        ui.add_enabled_ui(ready, |ui| {
-            small_split(ui, |ui| {
-                for (l, c) in [
-                    ("Open Project...", ToolbarCommand::OpenProject),
-                    ("Open Files...", ToolbarCommand::OpenFiles),
-                    ("Open Folder...", ToolbarCommand::OpenFolder),
+        {
+            self.panel.commands.push(ToolbarCommand::New);
+        }
+        if split_button(
+            ui,
+            ready,
+            tool_button(ph::FOLDER_OPEN, false),
+            "Open... (Ctrl+O)",
+            |ui| {
+                for (i, l, c) in [
+                    (ph::FOLDERS, "Open Project...", ToolbarCommand::OpenProject),
+                    (ph::FILE, "Open Files...", ToolbarCommand::OpenFiles),
+                    (
+                        ph::FOLDER_OPEN,
+                        "Open Folder...",
+                        ToolbarCommand::OpenFolder,
+                    ),
                 ] {
-                    if ui.button(l).clicked() {
+                    if menu_item(ui, i, l, false) {
                         self.panel.commands.push(c);
                         ui.close();
                     }
                 }
-            });
-        });
+            },
+        )
+        .clicked()
+        {
+            self.panel.commands.push(ToolbarCommand::Open);
+        }
         tip(
-            ui.add_enabled(ps.has_file, egui::Button::new("Save")),
+            ui.add_enabled(ps.has_file, tool_button(ph::FLOPPY_DISK, false)),
             "Save (Ctrl+S)",
         )
         .clicked()
         .then(|| self.panel.commands.push(ToolbarCommand::Save));
         tip(
-            ui.add_enabled(ps.has_project, egui::Button::new("Save All")),
+            ui.add_enabled(ps.has_project, tool_button(ph::FLOPPY_DISK_BACK, false)),
             "Save All (Ctrl+Shift+S)",
         )
         .clicked()
         .then(|| self.panel.commands.push(ToolbarCommand::SaveAll));
-        ui.separator();
+        separator(ui);
 
-        // ---- Select objects / Exit edit mode, with the selection modes
+        // ---- Select objects / Exit edit mode, with the selection modes; the button shows the
+        // current mode's icon like CodeWalker's
         let select_tip = format!(
-            "Select objects / Exit edit mode ({}, {})",
-            key(super::keybindings::Binding::ToggleMouseSelect),
-            key(super::keybindings::Binding::ExitEditMode)
+            "Select objects / Exit edit mode ({}, {})\nSelection mode: {}",
+            key(Binding::ToggleMouseSelect),
+            key(Binding::ExitEditMode),
+            self.sel.mode.name()
         );
         let on = self.input.mouse_select;
-        if tip(ui.add(egui::Button::selectable(on, "Select")), &select_tip).clicked() {
+        if split_button(
+            ui,
+            true,
+            tool_button(mode_icon(self.sel.mode), on),
+            &select_tip,
+            |ui| {
+                for (l, m) in SELECT_MODES {
+                    if menu_item(ui, mode_icon(m), l, self.sel.mode == m) {
+                        self.sel.mode = m;
+                        self.input.mouse_select = true;
+                        ui.close();
+                    }
+                }
+            },
+        )
+        .clicked()
+        {
             self.input.mouse_select = !on;
             self.sel.widget.mode = WidgetMode::Default;
         }
-        small_split(ui, |ui| {
-            for (l, m) in SELECT_MODES {
-                if ui.selectable_label(self.sel.mode == m, l).clicked() {
-                    self.sel.mode = m;
-                    self.input.mouse_select = true;
-                    ui.close();
-                }
-            }
-        });
-        ui.separator();
+        separator(ui);
 
         // ---- Move, Rotate, Scale, Transform space, Snap
-        for (label, mode, b) in [
+        for (glyph, label, mode, b) in [
             (
+                ph::ARROWS_OUT_CARDINAL,
                 "Move",
                 WidgetMode::Position,
-                super::keybindings::Binding::EditPosition,
+                Binding::EditPosition,
             ),
             (
+                ph::ARROW_CLOCKWISE,
                 "Rotate",
                 WidgetMode::Rotation,
-                super::keybindings::Binding::EditRotation,
+                Binding::EditRotation,
             ),
             (
+                ph::ARROWS_OUT,
                 "Scale",
                 WidgetMode::Scale,
-                super::keybindings::Binding::EditScale,
+                Binding::EditScale,
             ),
         ] {
             let on = self.sel.widget.mode == mode;
             if tip(
-                ui.add(egui::Button::selectable(on, label)),
+                ui.add(tool_button(glyph, on)),
                 &format!("{label} ({})", key(b)),
             )
             .clicked()
@@ -292,104 +414,123 @@ impl WorldView {
             }
         }
         let os = self.sel.widget.object_space;
-        if tip(
-            ui.button(if os { "Object" } else { "World" }),
-            "Toggle transform space",
-        )
+        let (space_icon, space_tip) = if os {
+            (ph::CUBE, "Transform space: Object (click to toggle)")
+        } else {
+            (ph::GLOBE, "Transform space: World (click to toggle)")
+        };
+        if split_button(ui, true, tool_button(space_icon, false), space_tip, |ui| {
+            if menu_item(ui, ph::CUBE, "Object space", os) {
+                self.sel.widget.object_space = true;
+                ui.close();
+            }
+            if menu_item(ui, ph::GLOBE, "World space", !os) {
+                self.sel.widget.object_space = false;
+                ui.close();
+            }
+        })
         .clicked()
         {
             self.sel.widget.object_space = !os;
         }
-        small_split(ui, |ui| {
-            if ui.selectable_label(os, "Object space").clicked() {
-                self.sel.widget.object_space = true;
-                ui.close();
-            }
-            if ui.selectable_label(!os, "World space").clicked() {
-                self.sel.widget.object_space = false;
-                ui.close();
-            }
-        });
         // `ToolbarSnapButton`: toggles snapping, shows the last chosen mode
         let snap = self.sel.snap.mode;
-        let snap_label = if snap == SnapMode::None {
+        let snap_shown = if snap == SnapMode::None {
             self.sel.snap.prev
         } else {
             snap
         };
-        let snap_text = match snap_label {
+        let snap_text = match snap_shown {
             SnapMode::Ground | SnapMode::None => "Snap to Ground",
             m => m.label(),
         };
-        if tip(
-            ui.add(egui::Button::selectable(snap != SnapMode::None, snap_text)),
-            snap_text,
+        let snap_tip = format!(
+            "{snap_text} ({})",
+            if snap == SnapMode::None { "off" } else { "on" }
+        );
+        if split_button(
+            ui,
+            true,
+            tool_button(snap_icon(snap_shown), snap != SnapMode::None),
+            &snap_tip,
+            |ui| {
+                for m in [SnapMode::Ground, SnapMode::Grid, SnapMode::Hybrid] {
+                    if menu_item(ui, snap_icon(m), m.label(), snap == m) {
+                        self.sel.snap.set_mode(m);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if menu_item(ui, ph::RULER, "Grid Size...", false) {
+                    self.panel.show_snap_settings();
+                    ui.close();
+                }
+                ui.menu_button(
+                    (icon(ph::ARROW_CLOCKWISE, 14.0), "Rotation Snapping"),
+                    |ui| {
+                        let cur = self.sel.widget.snap_angle_degrees();
+                        for (l, v) in [
+                            ("Off", 0.0f32),
+                            ("1 Degree", 1.0),
+                            ("2 Degrees", 2.0),
+                            ("5 Degrees", 5.0),
+                            ("10 Degrees", 10.0),
+                            ("45 Degrees", 45.0),
+                            ("90 Degrees", 90.0),
+                        ] {
+                            if menu_text(ui, l, (cur - v).abs() < 1e-4) {
+                                self.sel.widget.set_snap_angle_degrees(v);
+                                self.panel.opts.snap_angle = v;
+                                ui.close();
+                            }
+                        }
+                        if menu_text(ui, "Custom...", false) {
+                            self.panel.show_snap_settings();
+                            ui.close();
+                        }
+                    },
+                );
+            },
         )
         .clicked()
         {
             self.sel.snap.toggle();
         }
-        small_split(ui, |ui| {
-            for m in [SnapMode::Ground, SnapMode::Grid, SnapMode::Hybrid] {
-                if ui.selectable_label(snap == m, m.label()).clicked() {
-                    self.sel.snap.set_mode(m);
-                    ui.close();
-                }
-            }
-            if ui.button("Grid Size...").clicked() {
-                self.panel.show_snap_settings();
-                ui.close();
-            }
-            ui.menu_button("Rotation Snapping", |ui| {
-                let cur = self.sel.widget.snap_angle_degrees();
-                for (l, v) in [
-                    ("Off", 0.0f32),
-                    ("1 Degree", 1.0),
-                    ("2 Degrees", 2.0),
-                    ("5 Degrees", 5.0),
-                    ("10 Degrees", 10.0),
-                    ("45 Degrees", 45.0),
-                    ("90 Degrees", 90.0),
-                ] {
-                    if ui.selectable_label((cur - v).abs() < 1e-4, l).clicked() {
-                        self.sel.widget.set_snap_angle_degrees(v);
-                        self.panel.opts.snap_angle = v;
-                        ui.close();
-                    }
-                }
-                if ui.button("Custom...").clicked() {
-                    self.panel.show_snap_settings();
-                    ui.close();
-                }
-            });
-        });
-        ui.separator();
+        separator(ui);
 
         // ---- Undo, Redo
-        tip(
-            ui.add_enabled(!ps.undo.is_empty(), egui::Button::new("Undo")),
-            "Undo (Ctrl+Z)",
-        )
-        .clicked()
-        .then(|| self.panel.commands.push(ToolbarCommand::Undo));
-        ui.add_enabled_ui(!ps.undo.is_empty(), |ui| {
-            small_split(ui, |ui| {
+        let undo_tip = match ps.undo.first() {
+            Some(l) => format!("Undo {l} (Ctrl+Z)"),
+            None => "Undo (Ctrl+Z)".to_string(),
+        };
+        if split_button(
+            ui,
+            !ps.undo.is_empty(),
+            tool_button(ph::ARROW_U_UP_LEFT, false),
+            &undo_tip,
+            |ui| {
                 for (i, l) in ps.undo.iter().take(30).enumerate() {
-                    if ui.button(l).clicked() {
+                    if menu_text(ui, l, false) {
                         self.panel.commands.push(ToolbarCommand::UndoTo(i));
                         ui.close();
                     }
                 }
-            });
-        });
-        tip(
-            ui.add_enabled(ps.redo.is_some(), egui::Button::new("Redo")),
-            "Redo (Ctrl+Y)",
+            },
         )
         .clicked()
-        .then(|| self.panel.commands.push(ToolbarCommand::Redo));
-        ui.add_enabled_ui(ps.redo.is_some(), |ui| {
-            small_split(ui, |ui| {
+        {
+            self.panel.commands.push(ToolbarCommand::Undo);
+        }
+        let redo_tip = match &ps.redo {
+            Some(l) => format!("Redo {l} (Ctrl+Y)"),
+            None => "Redo (Ctrl+Y)".to_string(),
+        };
+        if split_button(
+            ui,
+            ps.redo.is_some(),
+            tool_button(ph::ARROW_U_UP_RIGHT, false),
+            &redo_tip,
+            |ui| {
                 // the whole redo stack, next step first; step `i` redoes `i + 1` steps
                 let labels: Vec<&String> = if ps.redo_list.is_empty() {
                     ps.redo.iter().collect()
@@ -397,25 +538,39 @@ impl WorldView {
                     ps.redo_list.iter().collect()
                 };
                 for (i, l) in labels.into_iter().take(30).enumerate() {
-                    if ui.button(l).clicked() {
+                    if menu_text(ui, l, false) {
                         for _ in 0..=i {
                             self.panel.commands.push(ToolbarCommand::Redo);
                         }
                         ui.close();
                     }
                 }
-            });
-        });
-        ui.separator();
+            },
+        )
+        .clicked()
+        {
+            self.panel.commands.push(ToolbarCommand::Redo);
+        }
+        separator(ui);
 
         // ---- Selection info window, Project window
-        if tip(ui.button("Info"), "Selection info window").clicked() {
+        if tip(
+            ui.add(tool_button(ph::INFO, self.info.open)),
+            "Selection info window",
+        )
+        .clicked()
+        {
             self.info.open = true;
         }
-        if tip(ui.button("Project"), "Project window").clicked() {
+        if tip(
+            ui.add(tool_button(ph::FOLDERS, ps.window_open)),
+            "Project window",
+        )
+        .clicked()
+        {
             self.panel.commands.push(ToolbarCommand::ShowProject);
         }
-        ui.separator();
+        separator(ui);
 
         // ---- Add entity, Delete entity
         let mode = self.sel.mode;
@@ -426,11 +581,13 @@ impl WorldView {
                 | SelectionMode::Path
                 | SelectionMode::TrainTrack
         );
-        let add = ui.add_enabled(can_add, egui::Button::new("Add"));
+        let add = ui.add_enabled(can_add, tool_button(ph::PLUS_CIRCLE, false));
         if can_add {
-            tip(add, "Add entity").clicked().then(|| {
-                self.panel.commands.push(ToolbarCommand::AddItem(mode));
-            });
+            tip(add, &format!("Add {}", mode.name().to_lowercase()))
+                .clicked()
+                .then(|| {
+                    self.panel.commands.push(ToolbarCommand::AddItem(mode));
+                });
         } else {
             add.on_disabled_hover_text(format!(
                 "Add entity: not implemented yet for the {} selection mode",
@@ -438,27 +595,27 @@ impl WorldView {
             ));
         }
         tip(
-            ui.add_enabled(ps.has_item, egui::Button::new("Delete")),
+            ui.add_enabled(ps.has_item, tool_button(ph::TRASH, false)),
             "Delete entity",
         )
         .clicked()
         .then(|| self.panel.commands.push(ToolbarCommand::DeleteItem));
-        ui.separator();
+        separator(ui);
 
         // ---- Copy, Paste
         tip(
-            ui.add_enabled(ps.has_item, egui::Button::new("Copy")),
+            ui.add_enabled(ps.has_item, tool_button(ph::COPY, false)),
             "Copy (Ctrl+C)",
         )
         .clicked()
         .then(|| self.panel.commands.push(ToolbarCommand::CopyItem));
         tip(
-            ui.add_enabled(ps.can_paste, egui::Button::new("Paste")),
+            ui.add_enabled(ps.can_paste, tool_button(ph::CLIPBOARD, false)),
             "Paste (Ctrl+V)",
         )
         .clicked()
         .then(|| self.panel.commands.push(ToolbarCommand::PasteItem));
-        ui.separator();
+        separator(ui);
 
         // ---- Camera mode
         let cur = ProjectionMode::from_name(&settings.controls.camera_mode).unwrap_or_default();
@@ -467,28 +624,34 @@ impl WorldView {
             ProjectionMode::MapView => "Map View",
             ProjectionMode::Orthographic => "Orthographic",
         };
-        if tip(
-            ui.button(format!("Camera: {}", name(cur))),
-            "Camera Mode (toggle perspective / 2D map)",
+        let cam_tip = format!(
+            "Camera Mode: {} (click to toggle perspective / 2D map)",
+            name(cur)
+        );
+        if split_button(
+            ui,
+            true,
+            tool_button(camera_icon(cur), false),
+            &cam_tip,
+            |ui| {
+                for m in [
+                    ProjectionMode::Perspective,
+                    ProjectionMode::MapView,
+                    ProjectionMode::Orthographic,
+                ] {
+                    if menu_item(ui, camera_icon(m), name(m), cur == m) {
+                        settings.controls.camera_mode = m.name().to_string();
+                        set_projection(&mut self.viewport, settings);
+                        ui.close();
+                    }
+                }
+            },
         )
         .clicked()
         {
             super::camera::toggle_map_view(&mut settings.controls);
             set_projection(&mut self.viewport, settings);
         }
-        small_split(ui, |ui| {
-            for m in [
-                ProjectionMode::Perspective,
-                ProjectionMode::MapView,
-                ProjectionMode::Orthographic,
-            ] {
-                if ui.selectable_label(cur == m, name(m)).clicked() {
-                    settings.controls.camera_mode = m.name().to_string();
-                    set_projection(&mut self.viewport, settings);
-                    ui.close();
-                }
-            }
-        });
     }
 }
 

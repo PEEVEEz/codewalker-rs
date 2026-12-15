@@ -13,6 +13,7 @@ mod project;
 mod settings;
 mod toasts;
 mod tools;
+mod ui_icons;
 mod viewers;
 mod world;
 

@@ -211,6 +211,7 @@ impl CodeWalkerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, files: Vec<PathBuf>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         add_symbol_font(&cc.egui_ctx);
+        crate::ui_icons::install(&cc.egui_ctx);
         let renderer = cc.wgpu_render_state.as_ref().map(Renderer::new);
         let mut toasts = Toasts::default();
         match &renderer {
