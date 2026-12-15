@@ -724,6 +724,9 @@ pub struct ConvertedGeometry {
     pub info: GeometryInfo,
     /// The geometry's shader (a copy; the model viewer edits it and rebuilds the material).
     pub shader: Option<ShaderFx>,
+    /// Second texture coordinates of a `vehicle_paint*` geometry (empty otherwise): the
+    /// channel a mod kit livery is mapped on (the Vehicles window swaps it in for a livery).
+    pub paint_uv1: Vec<glam::Vec2>,
 }
 
 /// A converted model (one entry of a LOD list).
@@ -810,8 +813,14 @@ pub fn convert_geometry(
         }
         material = build_material(sh, tex, with_textures);
     }
+    let mut paint_uv1 = Vec::new();
     let mesh = match g.decode_mesh() {
         Ok(md) => {
+            if info.shader.starts_with("vehicle_paint")
+                && md.texcoords[1].len() == md.positions.len()
+            {
+                paint_uv1 = md.texcoords[1].clone();
+            }
             info.vertices = md.positions.len();
             info.triangles = md.indices.len() / 3;
             let mut mi = mesh_input(&md, material);
@@ -829,6 +838,7 @@ pub fn convert_geometry(
         mesh,
         info,
         shader: shader.cloned(),
+        paint_uv1,
     }
 }
 

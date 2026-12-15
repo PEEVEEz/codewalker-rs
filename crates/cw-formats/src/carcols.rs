@@ -67,6 +67,8 @@ pub struct VehicleKit {
     pub livery2_names: Vec<String>,
     /// Slot names (mod type -> label).
     pub slot_names: Vec<(String, String)>,
+    /// `linkMods` (`CVehicleModLink`): `(model name, bone)` of the models a visible mod links.
+    pub link_mods: Vec<(String, String)>,
 }
 
 /// `CVehicleWheel`.
@@ -119,6 +121,10 @@ pub(crate) fn parse_kit(n: Node<'_, '_>) -> VehicleKit {
             collision_bone: child_text(m, "collisionBone"),
             turn_off_extra: child_bool(m, "turnOffExtra"),
         });
+    }
+    for l in items(n, "linkMods") {
+        k.link_mods
+            .push((child_text(l, "modelName"), child_text(l, "bone")));
     }
     for s in items(n, "slotNames") {
         k.slot_names

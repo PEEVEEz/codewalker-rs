@@ -18,9 +18,9 @@ use glam::{Vec2, Vec3};
 use crate::game::Pending;
 
 /// Starfield texture of `skydome.ytd` (hash of `starfield`).
-const STARFIELD_HASH: u32 = 1064311147;
+pub(crate) const STARFIELD_HASH: u32 = 1064311147;
 /// Moon texture of `skydome.ytd` (hash of `moon-new`).
-const MOON_HASH: u32 = 234339206;
+pub(crate) const MOON_HASH: u32 = 234339206;
 
 /// Options of the environment (CodeWalker labels and defaults where they apply).
 #[derive(Clone, Debug)]
