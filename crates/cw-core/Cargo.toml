@@ -3,6 +3,8 @@ name = "cw-core"
 description = "Core utilities shared by all codewalker-rs crates: hashing, binary reading, string index"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

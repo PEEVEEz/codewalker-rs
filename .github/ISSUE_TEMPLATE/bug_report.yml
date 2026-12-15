@@ -1,0 +1,71 @@
+name: Bug report
+description: Something crashes, renders wrong, or behaves differently from CodeWalker.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please do not attach game files; name the file and its path in the archives instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the world view
+        2. Go to ...
+        3. Select ...
+    validations:
+      required: true
+  - type: input
+    id: file
+    attributes:
+      label: Game file or location
+      description: The archive path of the file, or the world coordinates, if it matters.
+      placeholder: x64e.rpf\levels\gta5\vehicles.rpf\adder.yft
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Game edition
+      options:
+        - Legacy
+        - Enhanced
+        - Not relevant
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Part of the project
+      options:
+        - World view
+        - Project window / editing
+        - RPF explorer
+        - Model, texture or other viewer
+        - Command line (cw)
+        - Library crate
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+      placeholder: 15d8923
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Windows version and GPU.
+      placeholder: Windows 11, NVIDIA RTX 3070
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Error messages, a panic backtrace (run with RUST_BACKTRACE=1), or screenshots.

@@ -3,6 +3,8 @@ name = "cw-world"
 description = "Game file cache and world model: DLC loading, archetypes, map streaming"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

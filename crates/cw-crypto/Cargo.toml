@@ -3,6 +3,8 @@ name = "cw-crypto"
 description = "GTA V archive cryptography: AES, NG (TFIT) and key extraction from the game executable"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

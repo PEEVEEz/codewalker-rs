@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a new feature, or a CodeWalker feature that is still missing.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like?
+      description: Describe the feature and the problem it solves.
+    validations:
+      required: true
+  - type: textarea
+    id: codewalker
+    attributes:
+      label: CodeWalker reference
+      description: If CodeWalker has this feature, where is it (menu, window, or source file)?
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to work on this myself.

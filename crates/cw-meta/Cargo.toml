@@ -3,6 +3,8 @@ name = "cw-meta"
 description = "Meta, PSO and RBF formats, XML conversion, YMAP/YTYP"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

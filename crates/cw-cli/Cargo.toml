@@ -3,6 +3,8 @@ name = "cw-cli"
 description = "Command-line tool: list, extract and convert GTA V files"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [lib]

@@ -1553,7 +1553,9 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, &mut f);
+            let mut out = ctx.run_ui(raw, &mut f);
+            // No renderer here: drop the font atlas upload (egui asserts unhandled deltas).
+            out.textures_delta.clear();
             text = collect(&out.shapes);
         }
         text

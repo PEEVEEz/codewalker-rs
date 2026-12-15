@@ -3,6 +3,8 @@ name = "cw-formats"
 description = "Other GTA V formats: YND paths, YNV navmeshes, GXT2 text, cache files, heightmaps"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

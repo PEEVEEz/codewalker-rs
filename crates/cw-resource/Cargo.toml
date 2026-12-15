@@ -3,6 +3,8 @@ name = "cw-resource"
 description = "RSC7 resource parsing: textures, drawables, fragments, bounds"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

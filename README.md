@@ -1,106 +1,180 @@
+<div align="center">
+
 # codewalker-rs
 
-A Rust reimplementation of [CodeWalker](https://github.com/dexyfex/CodeWalker), the GTA V file explorer,
-model viewer and world viewer.
+**A Rust port of [CodeWalker](https://github.com/dexyfex/CodeWalker): a file explorer, model viewer, world viewer and map editor for GTA V.**
 
-> Status: work in progress. File format support is ported from CodeWalker's C# source; the desktop app
-> uses egui + wgpu instead of WinForms + DirectX 11.
+[![CI](https://github.com/PEEVEEz/codewalker-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/PEEVEEz/codewalker-rs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey.svg)
+
+[Features](#features) · [Getting started](#getting-started) · [Command line](#command-line) · [Workspace](#workspace) · [Contributing](#contributing) · [Credits](#credits)
+
+</div>
+
+---
+
+codewalker-rs reads, renders and edits the files of Grand Theft Auto V (Legacy and Enhanced editions).
+It follows CodeWalker closely: the same file formats, the same world view controls, and `.cwproj` projects that
+both tools can open. The desktop app uses [egui](https://github.com/emilk/egui) and
+[wgpu](https://wgpu.rs) instead of WinForms and DirectX 11, and every format is also available as a library
+crate and through a command-line tool.
+
+> [!NOTE]
+> This project is a work in progress. Most of CodeWalker is ported, but expect rough edges and missing pieces.
+> Back up your files before you save over them.
 
 ## Features
 
-- **Archives**: RPF7 reading and writing (add, replace, rename, delete, defragment, new archives) with
-  AES / NG decryption and NG re-encryption, nested archives.
-- **Resources**: read, write and XML export/import for textures (YTD), drawables (YDR / YDD),
-  fragments (YFT), collision bounds (YBN), paths (YND) and navmeshes (YNV), in both legacy and Gen9
-  (Enhanced) layouts. Clip / expression / filter dictionaries (YCD / YED / YFD). FBX import to YDR.
-- **Metadata**: Meta, PSO and RBF read, write and XML import/export; typed YMAP / YTYP read and save.
-- **Other formats**: AWC audio (PCM / ADPCM, WAV export), REL audio data (read and write), FXC shaders,
-  YPT particles, YLD cloth, MRF move networks, GTXD, YVR / YWR records, cutscenes (CUT), peds /
-  vehicles / carcols meta, timecycle and weather, clouds, water, distant lights, train tracks, pop zones,
-  scenarios (read and write), GXT2, cache files, heightmaps / watermaps, DLC setup files.
-- **World view**: CodeWalker's side panel (View / Markers / Selection / Options tabs) and toolbar with the
-  same controls, camera and key bindings (WASD / R / F, Shift / Ctrl speed, drag to look, wheel zoom,
-  perspective / orthographic / 2D map modes, controller support, ped / first-person mode), World, Ymap
-  and Model view modes, markers, World Search / Info / Statistics windows. Rendering: timecycle /
-  weather sky, sun, moon and cloud hats, cascaded shadows, HDR with eye adaptation and bloom, deferred
-  LOD lights and drawable lights, distant lights, CodeWalker's water shader, grass, tree LOD
-  billboards, terrain and tint materials, HD texture dictionaries, CodeWalker's render modes.
-  18 selection modes with a move / rotate / scale gizmo and grid / ground snapping, overlays
-  (collision with layer filters, paths, navmesh, trains, scenarios, pop zones, car generators,
-  occluders, MLO rooms and portals, water quads, heightmap, watermap, audio zones, skeletons).
-- **Project window**: CodeWalker-compatible `.cwproj` projects for editing ymaps, ytyps, paths, navmeshes,
-  train tracks, collision, scenarios and audio, with undo / redo, Menyoo XML import, a manifest
-  generator, and the LOD light and navmesh generators.
-- **Viewers**: RPF explorer with edit mode, icon / list / details views, texture viewer, model viewer with
-  GPU skinning, animation playback, material and light editors and save, Peds window with animation,
-  Vehicles window with colours and liveries, Cutscene window, audio player, Audio Explorer, REL / FXC /
-  YPT / YLD / MRF / GTXD / distant lights / record viewers, binary search and extract tools.
-- **CLI** (`cw-cli`): list, search, extract, convert and verify files from the command line.
+### World view
 
-## Building
+- CodeWalker's side panel (View, Markers, Selection and Options tabs) and toolbar, with the same camera and key bindings:
+  WASD, R / F, Shift / Ctrl for speed, drag to look, mouse wheel to zoom.
+- Perspective, orthographic and 2D map cameras, controller support, and a ped / first-person mode.
+- World, Ymap and Model view modes, markers, and World Search, Info and Statistics windows.
+- Rendering: timecycle and weather sky, sun, moon and cloud hats, cascaded shadows, HDR with eye adaptation and bloom,
+  deferred LOD lights and drawable lights, distant lights, water, grass, tree LOD billboards, terrain and tint
+  materials, HD texture dictionaries, and CodeWalker's render modes.
+- 18 selection modes, a move / rotate / scale gizmo with grid and ground snapping.
+- Overlays for collision (with layer filters), paths, navmeshes, trains, scenarios, pop zones, car generators,
+  occluders, MLO rooms and portals, water quads, heightmaps, watermaps, audio zones and skeletons.
 
-Requires Rust 1.85+ (edition 2024).
+### Editing
 
-```powershell
-cargo build --release
-```
+- A project window that opens and saves CodeWalker-compatible `.cwproj` projects.
+- Edit ymaps, ytyps, paths, navmeshes, train tracks, collision, interiors, scenarios and audio, with undo and redo.
+- Menyoo XML import, a manifest generator, and the LOD light and navmesh generators.
 
-Run the desktop app:
+### Explorer and viewers
 
-```powershell
+- RPF explorer with an edit mode and icon, list and details views.
+- Texture viewer, and a model viewer with GPU skinning, animation playback, and material and light editors.
+- Peds window with animation, Vehicles window with colours and liveries, and a Cutscene window.
+- Audio player and Audio Explorer.
+- Viewers for REL, FXC, YPT, YLD, MRF, GTXD, distant lights and records, plus binary search and extract tools.
+
+### File formats
+
+| Area | Formats |
+|---|---|
+| Archives | RPF7 read and write (add, replace, rename, delete, defragment, new archives), AES and NG decryption, NG re-encryption, nested archives |
+| Resources | YTD, YDR, YDD, YFT, YBN, YND, YNV: read, write and XML export / import, in both Legacy and Gen9 (Enhanced) layouts. YCD, YED, YFD. FBX import to YDR |
+| Metadata | Meta, PSO and RBF: read, write and XML import / export. Typed YMAP and YTYP read and save |
+| Audio | AWC (PCM / ADPCM, WAV export), REL read and write |
+| Other | FXC, YPT, YLD, MRF, GTXD, YVR / YWR, CUT, GXT2, peds / vehicles / carcols meta, timecycle, weather, clouds, water, distant lights, train tracks, pop zones, scenarios, cache files, heightmaps, watermaps, DLC setup files |
+
+## Getting started
+
+### Requirements
+
+- A legal PC copy of GTA V (Legacy or Enhanced). codewalker-rs ships no game files.
+- Windows 10 or 11 with a GPU that supports Direct3D 12 or Vulkan.
+- To build from source: [Rust](https://rustup.rs) 1.95 or newer (the workspace uses edition 2024).
+
+### Download
+
+Get the latest Windows build from the [Releases](https://github.com/PEEVEEz/codewalker-rs/releases/latest) page.
+Unzip it anywhere and run `codewalker.exe`. The zip also contains `cw.exe`, the command-line tool.
+
+### Build from source
+
+```sh
+git clone https://github.com/PEEVEEz/codewalker-rs.git
+cd codewalker-rs
 cargo run --release -p codewalker
 ```
 
-Run the CLI:
+On first start the app looks for the game in the usual Steam, Epic Games and Rockstar Games folders. If it does
+not find it, choose the folder yourself. Settings are saved in `%APPDATA%\codewalker-rs`.
 
-```powershell
-cargo run --release -p cw-cli -- --help
-```
+The first build takes a while. Later builds are incremental.
 
-### CLI examples
-
-```powershell
-cargo run --release -p cw-cli -- --game "C:\Program Files\Epic Games\GTAV" keys
-```
-
-```powershell
-cargo run --release -p cw-cli -- --game "C:\Program Files\Epic Games\GTAV" find "*adder*"
-```
-
-```powershell
-cargo run --release -p cw-cli -- --game "C:\Program Files\Epic Games\GTAV" verify
-```
-
-Other commands: `ls`, `extract`, `info`, `tex` (DDS/PNG), `model` (glTF/OBJ), `xml`, `text`, `hash`, `unhash`.
-`verify` parses every resource in the game and reports failures per file type.
-
-## Game keys
+### Game keys
 
 GTA V archives are encrypted. Like CodeWalker, codewalker-rs finds the AES key inside your own copy of the
-game executable (`gta5.exe`, or `gta5_enhanced.exe` for the Enhanced edition), then uses it to unlock the
-remaining key tables bundled in `data/magic.dat` (taken from CodeWalker). No usable key is distributed without the
-game. The keys are cached after the first scan.
+game executable (`GTA5.exe`, or `GTA5_Enhanced.exe` for the Enhanced edition) and uses it to unlock the remaining
+key tables in `data/magic.dat`, which comes from CodeWalker. Those tables are useless without the game. The keys
+are cached after the first scan, so later starts are fast.
+
+## Command line
+
+The `cw` tool works with the same libraries as the app, without a window.
+
+```sh
+cargo install --path crates/cw-cli   # installs `cw`
+cw --help
+```
+
+Point it at the game with `--game <folder>` or the `GTA_FOLDER` environment variable. Add `--gen9` for the Enhanced
+edition.
+
+```sh
+cw --game "C:\Program Files\Epic Games\GTAV" keys   # find and cache the keys
+cw find "*adder*"                                   # search every archive
+cw extract "*adder*" -o out                         # extract matching files
+cw model out/adder.yft -o adder.glb --textures      # export a model to glTF
+cw tex out/adder.ytd -o textures --format png       # export textures
+cw xml out/some_map.ymap -o some_map.ymap.xml       # convert Meta / PSO / RBF to XML
+cw verify --types ydr,ytd                           # parse resources and report failures
+```
+
+| Command | What it does |
+|---|---|
+| `keys` | Find the decryption keys for the game folder and save the cache |
+| `ls` | List the entries of an `.rpf` file or a path inside the game archives |
+| `find` | Search all game entries by glob (`*.ytd`) or substring (`adder`) |
+| `extract` | Extract files, decrypted and decompressed |
+| `info` | Print a summary of a file |
+| `tex` | Export textures as DDS or PNG |
+| `model` | Export a YDR / YDD / YFT as `.glb` or `.obj` |
+| `xml` | Convert Meta, PSO and RBF files to XML |
+| `text` | Dump a GXT2 string table |
+| `hash` / `unhash` | Compute a JOAAT hash, or look up the name behind one |
+| `verify` | Parse every resource in the game and report failures per file type |
+
+Run `cw <command> --help` for the options of each command.
 
 ## Workspace
 
+The project is a Cargo workspace. Each crate can be used on its own.
+
 | Crate | Purpose |
 |---|---|
-| `cw-core` | joaat hashing, hash → name index, binary reader / writer |
-| `cw-crypto` | AES / NG crypto, key extraction |
-| `cw-rpf` | RPF7 archives and game folder scanning |
-| `cw-resource` | RSC7 resources: textures, drawables, fragments, bounds, DDS |
-| `cw-meta` | Meta / PSO / RBF, XML export, YMAP / YTYP |
-| `cw-formats` | YND, YNV, GXT2, cache files, heightmaps, DLC files |
-| `cw-world` | game file cache, archetypes, map streaming |
-| `cw-render` | wgpu renderer |
-| `cw-cli` | command-line tool |
-| `codewalker` | egui desktop app |
+| [`cw-core`](crates/cw-core) | JOAAT hashing, hash-to-name index, binary reader and writer |
+| [`cw-crypto`](crates/cw-crypto) | AES and NG crypto, key extraction from the game executable |
+| [`cw-rpf`](crates/cw-rpf) | RPF7 archives and game folder scanning |
+| [`cw-resource`](crates/cw-resource) | RSC7 resources: textures, drawables, fragments, bounds, DDS |
+| [`cw-meta`](crates/cw-meta) | Meta, PSO and RBF, XML conversion, YMAP and YTYP |
+| [`cw-formats`](crates/cw-formats) | YND, YNV, GXT2, cache files, heightmaps, DLC files and more |
+| [`cw-world`](crates/cw-world) | Game file cache, archetypes, map streaming |
+| [`cw-render`](crates/cw-render) | wgpu renderer |
+| [`cw-cli`](crates/cw-cli) | The `cw` command-line tool |
+| [`codewalker`](crates/codewalker) | The egui desktop app |
+
+`data/` holds files the crates load at run time: key tables, known names and shader parameter tables.
+
+## Contributing
+
+Bug reports, fixes and new features are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) to get started, and
+follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Credits
 
-CodeWalker by dexyfex and contributors (MIT). This project ports its file format knowledge to Rust.
-GTA V is a trademark of Rockstar Games; this project is not affiliated with Rockstar Games.
+codewalker-rs would not exist without **[CodeWalker](https://github.com/dexyfex/CodeWalker)** by dexyfex and its
+contributors. Nearly all of its knowledge of GTA V's file formats, and much of its design, comes from their work.
+If you find this project useful, please support the original.
+
+Third-party notices are listed in [NOTICE.md](NOTICE.md).
+
+## Disclaimer
+
+codewalker-rs is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Rockstar Games
+or Take-Two Interactive. Grand Theft Auto and GTA V are trademarks of Take-Two Interactive Software, Inc. You need
+your own legal copy of the game to use this software. Follow the game's terms of service when you make and share
+mods.
 
 ## License
 
-MIT
+The code in this repository is released under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for the
+parts that come from other projects.
