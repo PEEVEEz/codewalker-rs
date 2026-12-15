@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "codewalker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "cw-core",
@@ -860,7 +860,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cw-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cw-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "parking_lot",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "cw-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "cw-formats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cw-core",
  "cw-crypto",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "cw-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "cw-meta"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cw-core",
  "cw-crypto",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "cw-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "cw-resource"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "cw-core",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "cw-rpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cw-core",
  "cw-crypto",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "cw-world"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "cw-core",
