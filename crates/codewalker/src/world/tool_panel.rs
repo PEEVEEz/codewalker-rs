@@ -1543,6 +1543,7 @@ mod tests {
 
     fn frame(ui_fn: impl FnMut(&mut Ui)) -> String {
         let ctx = egui::Context::default();
+        crate::ui_icons::install(&ctx);
         let mut f = ui_fn;
         let mut text = String::new();
         for _ in 0..2 {
@@ -1766,34 +1767,38 @@ mod tests {
 
     #[test]
     fn toolbar_has_codewalker_buttons_in_order() {
+        use crate::ui_icons::ph;
         let mut v = WorldView::default();
         let mut s = Settings::default();
         let t = frame(|ui| {
             let rect = ui.max_rect();
             v.toolbar_ui(ui, rect, &mut s);
         });
+        // The buttons show icons; their order is CodeWalker's (New, Open, Save, Save All, Select,
+        // Move, Rotate, Scale, Object space, Snap to Ground, Undo, Redo, Info, Project, Add,
+        // Delete, Copy, Paste, Camera). The drop-down carets between them are skipped.
         assert_in_order(
             &t,
             &[
-                "New",
-                "Open",
-                "Save",
-                "Save All",
-                "Select",
-                "Move",
-                "Rotate",
-                "Scale",
-                "Object",
-                "Snap",
-                "Undo",
-                "Redo",
-                "Info",
-                "Project",
-                "Add",
-                "Delete",
-                "Copy",
-                "Paste",
-                "Camera: Perspective",
+                ph::FILE_PLUS,
+                ph::FOLDER_OPEN,
+                ph::FLOPPY_DISK,
+                ph::FLOPPY_DISK_BACK,
+                ph::CUBE, // selection mode: Entity
+                ph::ARROWS_OUT_CARDINAL,
+                ph::ARROW_CLOCKWISE,
+                ph::ARROWS_OUT,
+                ph::CUBE, // transform space: Object
+                ph::ARROW_LINE_DOWN,
+                ph::ARROW_U_UP_LEFT,
+                ph::ARROW_U_UP_RIGHT,
+                ph::INFO,
+                ph::FOLDERS,
+                ph::PLUS_CIRCLE,
+                ph::TRASH,
+                ph::COPY,
+                ph::CLIPBOARD,
+                ph::VIDEO_CAMERA,
             ],
         );
     }
