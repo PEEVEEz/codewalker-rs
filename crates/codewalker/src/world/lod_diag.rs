@@ -448,8 +448,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 pub(super) fn headless() -> Option<cw_render::Renderer> {
     use cw_render::wgpu;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter =
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+    let adapter = cw_render::test_adapter(&instance)?;
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: cw_render::optional_features() & adapter.features(),
         required_limits: wgpu::Limits::default(),

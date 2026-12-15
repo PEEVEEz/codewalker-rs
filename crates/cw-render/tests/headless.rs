@@ -9,9 +9,7 @@ use glam::{Mat4, Vec2, Vec3};
 
 fn headless() -> Option<Renderer> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
+    let adapter = cw_render::test_adapter(&instance)?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: cw_render::optional_features() & adapter.features(),
         required_limits: wgpu::Limits::default(),

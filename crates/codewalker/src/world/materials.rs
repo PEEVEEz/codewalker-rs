@@ -457,9 +457,7 @@ mod tests {
 
         // headless renderer
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) =
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        else {
+        let Some(adapter) = cw_render::test_adapter(&instance) else {
             eprintln!("no adapter; only checking the conversion");
             return;
         };

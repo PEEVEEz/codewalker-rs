@@ -95,3 +95,21 @@ pub fn wgpu_configuration() -> egui_wgpu::WgpuConfiguration {
         ..Default::default()
     }
 }
+
+/// The GPU adapter for headless rendering tests, or `None` to skip them.
+///
+/// Software adapters (WARP, llvmpipe, as on CI machines without a GPU) are skipped: the
+/// renderer's output on them differs from real GPUs, so pixel checks would fail. Set
+/// `CW_TEST_SOFTWARE_GPU=1` to run the tests on a software adapter anyway.
+#[doc(hidden)]
+pub fn test_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()?;
+    let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    if software && std::env::var_os("CW_TEST_SOFTWARE_GPU").is_none() {
+        eprintln!("software GPU adapter; skipping (set CW_TEST_SOFTWARE_GPU=1 to run)");
+        return None;
+    }
+    Some(adapter)
+}

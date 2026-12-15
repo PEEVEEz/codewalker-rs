@@ -12,7 +12,7 @@ glam.workspace = true
 bytemuck.workspace = true
 log.workspace = true
 eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
+pollster = "1.0.3"
 
 [dev-dependencies]
 png = "0.18.1"
-pollster = "1.0.3"
