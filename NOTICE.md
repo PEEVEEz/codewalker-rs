@@ -61,6 +61,12 @@ The FBX reader in `crates/codewalker/src/tools/import_fbx.rs` is a separate, sma
 this project. It contains no code from [FbxWriter](https://github.com/hamish-milne/FbxWriter) (GPL), which CodeWalker
 uses for its own FBX support.
 
+## Phosphor Icons
+
+The world view toolbar uses the [Phosphor](https://phosphoricons.com) icon font (MIT License, Copyright (c) Phosphor
+Icons), embedded through the [`egui-phosphor`](https://crates.io/crates/egui-phosphor) crate. The toolbar follows the
+layout of CodeWalker's, but no icons are taken from CodeWalker.
+
 ## Rust dependencies
 
 codewalker-rs depends on many crates from [crates.io](https://crates.io), each under its own license, mostly MIT
