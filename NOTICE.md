@@ -77,4 +77,5 @@ and/or Apache-2.0. `Cargo.lock` lists them all; run `cargo tree` to see them, or
 
 Grand Theft Auto and GTA V are trademarks of Take-Two Interactive Software, Inc. codewalker-rs is not affiliated
 with, endorsed by or sponsored by Rockstar Games or Take-Two Interactive. No game files are included in this
-repository.
+repository. The screenshots in `assets/screenshots` show game content as displayed by the app, to illustrate
+what it does; that content belongs to its owners.

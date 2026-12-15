@@ -22,6 +22,12 @@ both tools can open. The desktop app uses [egui](https://github.com/emilk/egui) 
 crate, through a command-line tool, and through an [MCP](https://modelcontextprotocol.io) server that lets AI
 assistants search and inspect the game files.
 
+<p align="center">
+  <img src="assets/screenshots/world-view.jpg" alt="The world view showing the downtown Los Santos skyline, freeways and the hills behind" width="100%">
+  <br>
+  <em>The world view: downtown Los Santos with the toolbar and side panel.</em>
+</p>
+
 > [!NOTE]
 > This project is a work in progress. Most of CodeWalker is ported, but expect rough edges and missing pieces.
 > Back up your files before you save over them.
@@ -54,6 +60,12 @@ assistants search and inspect the game files.
 - Peds window with animation, Vehicles window with colours and liveries, and a Cutscene window.
 - Audio player and Audio Explorer.
 - Viewers for REL, FXC, YPT, YLD, MRF, GTXD, distant lights and records, plus binary search and extract tools.
+
+<p align="center">
+  <img src="assets/screenshots/explorer.png" alt="RPF explorer listing the vehicle files inside vehicles.rpf" width="100%">
+  <br>
+  <em>The RPF explorer: browsing the files inside vehicles.rpf.</em>
+</p>
 
 ### File formats
 
