@@ -1,0 +1,1057 @@
+//! The MCP tools.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use cw_cli::archive::{ListRow, descendants, list_dir, root_rows, row_for};
+use cw_cli::ctx::{Input, input_from_entry, load_disk_input};
+use cw_cli::export::{collect_textures, texture_png};
+use cw_cli::pattern::Pattern;
+use cw_core::{JenkIndex, joaat_lower};
+use cw_rpf::EntryRef;
+use cw_world::search::{name_of, search_archetypes};
+use glam::Vec3;
+use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::game::{Game, Loaded, Placement};
+
+type ToolResult = Result<CallToolResult, McpError>;
+
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 500;
+
+fn ok_json(v: Value) -> ToolResult {
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string(&v).unwrap_or_default(),
+    )]))
+}
+
+fn ok_text(s: impl Into<String>) -> ToolResult {
+    Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
+}
+
+/// A failure the model should see and react to (wrong path, nothing found, ...).
+fn tool_err(e: impl std::fmt::Display) -> ToolResult {
+    Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+        "{e:#}"
+    ))]))
+}
+
+/// Run blocking archive / parsing work off the async runtime.
+async fn blocking<F>(f: F) -> ToolResult
+where
+    F: FnOnce() -> anyhow::Result<ToolResult> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => tool_err(e),
+        Err(e) => tool_err(format!("internal error: {e}")),
+    }
+}
+
+/// `offset` / `limit` paging of a result list, with the totals the model needs to page on.
+fn page<T: Serialize>(items: &[T], offset: Option<usize>, limit: Option<usize>) -> Value {
+    let offset = offset.unwrap_or(0).min(items.len());
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let end = (offset + limit).min(items.len());
+    let mut v = json!({
+        "total": items.len(),
+        "offset": offset,
+        "returned": end - offset,
+        "items": &items[offset..end],
+    });
+    if end < items.len() {
+        v["next_offset"] = json!(end);
+    }
+    v
+}
+
+fn hex(h: u32) -> String {
+    format!("0x{h:08X}")
+}
+
+#[derive(Serialize)]
+struct FileRow {
+    path: String,
+    kind: &'static str,
+    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uncompressed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_version: Option<u32>,
+}
+
+impl From<ListRow> for FileRow {
+    fn from(r: ListRow) -> Self {
+        FileRow {
+            path: r.path,
+            kind: r.kind,
+            size: r.size,
+            uncompressed: r.uncompressed,
+            resource_version: r.version,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// parameters
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FindFilesArgs {
+    /// Glob (`*atm*.ydr`, `x64*\levels\*.ymap`) or plain substring (`adder`), matched against the
+    /// full lowercase archive path.
+    pub pattern: String,
+    /// Only files with this extension (`ydr`, `ytd`, `ymap`, ...).
+    pub ext: Option<String>,
+    /// First result to return (for paging).
+    pub offset: Option<usize>,
+    /// Max results (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListDirArgs {
+    /// Archive path such as `x64a.rpf\levels\gta5` or `update\update.rpf`. Empty lists the top
+    /// level archives.
+    #[serde(default)]
+    pub path: String,
+    /// Recurse into sub directories and nested archives.
+    #[serde(default)]
+    pub recursive: bool,
+    /// First result to return.
+    pub offset: Option<usize>,
+    /// Max results (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PathArgs {
+    /// Full archive path (`x64c.rpf\levels\gta5\props\...\prop_atm_01.ydr`), a bare file name
+    /// (`prop_atm_01.ydr`, resolved the way the game would), or a file on disk.
+    pub path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct XmlArgs {
+    /// File to convert (ymap, ytyp, ymt, .meta, PSO or RBF): archive path, bare name or disk path.
+    pub path: String,
+    /// Character offset to start at (for reading long files in parts).
+    pub offset: Option<usize>,
+    /// Max characters to return (default 20000).
+    pub max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ExportXmlArgs {
+    /// YDR / YDD / YFT / YTD / YBN to export: archive path, bare name or disk path.
+    pub path: String,
+    /// Absolute folder to write into (created if missing). The XML is written as
+    /// `<output_dir>\<name>.<ext>.xml` and textures as DDS into `<output_dir>\<name>\`, the
+    /// layout CodeWalker uses and Sollumz imports.
+    pub output_dir: String,
+    /// Extra texture dictionaries (archive paths or bare names) whose textures are also written
+    /// to the texture folder, e.g. a ped component's separate diffuse YTD.
+    #[serde(default)]
+    pub extra_ytds: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PreviewArgs {
+    /// YTD (or YDR / YDD / YFT with embedded textures): archive path, bare name or disk path.
+    pub path: String,
+    /// Texture name in that file (case insensitive).
+    pub texture: String,
+    /// Longest side of the returned image in pixels (default 512, max 2048).
+    pub max_size: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FindTextureArgs {
+    /// Texture name (`prop_atm_01_d`).
+    pub texture: String,
+    /// Texture dictionary to start from (name without `.ytd`); its parents and HD dictionary are
+    /// searched too.
+    pub txd: Option<String>,
+    /// Archetype whose texture dictionary to start from (alternative to `txd`).
+    pub archetype: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchArgs {
+    /// Substring of the archetype or asset name (at least 2 characters).
+    pub query: String,
+    /// First result to return.
+    pub offset: Option<usize>,
+    /// Max results (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct NameArgs {
+    /// Archetype name (`prop_atm_01`) or hex hash (`0x...`).
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PlacementArgs {
+    /// Archetype name. Substring match unless `exact` is true (e.g. `prop_atm` finds
+    /// prop_atm_01, prop_atm_02, prop_atm_03).
+    pub archetype: String,
+    /// Match the archetype name exactly.
+    #[serde(default)]
+    pub exact: bool,
+    /// Only placements within `radius` of this point: `[x, y, z]`.
+    pub near: Option<[f32; 3]>,
+    /// Radius for `near` (default 100).
+    pub radius: Option<f32>,
+    /// Include entities inside interiors (MLOs) and their entity sets (default true).
+    pub include_interiors: Option<bool>,
+    /// Only HD / orphan HD entities, skipping LOD / SLOD models (default true).
+    pub hd_only: Option<bool>,
+    /// First result to return.
+    pub offset: Option<usize>,
+    /// Max results (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct NearArgs {
+    /// X.
+    pub x: f32,
+    /// Y.
+    pub y: f32,
+    /// Z.
+    pub z: f32,
+    /// Search radius in metres (default 25, max 500).
+    pub radius: Option<f32>,
+    /// Only archetypes whose name contains this.
+    pub query: Option<String>,
+    /// Only HD / orphan HD entities (default true).
+    pub hd_only: Option<bool>,
+    /// Max results, nearest first (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StringsArgs {
+    /// Strings to hash with joaat (lowercased like the game does).
+    pub strings: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct HashesArgs {
+    /// Hashes as hex (`0x1A2B3C4D`, `1A2B3C4D`) or decimal (signed or unsigned).
+    pub hashes: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LabelsArgs {
+    /// GXT labels (`ADDER`, `CELL_EMAIL_BOD`) or hex hashes.
+    pub labels: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// server
+// ---------------------------------------------------------------------------------------------
+
+/// The MCP server.
+#[derive(Clone)]
+pub struct CwServer {
+    game: Arc<Game>,
+    tool_router: ToolRouter<Self>,
+}
+
+fn parse_hash(s: &str) -> Option<u32> {
+    let t = s.trim();
+    let h = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .or_else(|| t.strip_prefix("hash_"));
+    if let Some(h) = h {
+        return u32::from_str_radix(h, 16).ok();
+    }
+    if let Ok(v) = t.parse::<u32>() {
+        return Some(v);
+    }
+    if let Ok(v) = t.parse::<i32>() {
+        return Some(v as u32);
+    }
+    if t.len() == 8 {
+        return u32::from_str_radix(t, 16).ok();
+    }
+    None
+}
+
+/// Name -> hash, accepting hex hashes too.
+fn name_hash(s: &str) -> u32 {
+    let t = s.trim();
+    if (t.starts_with("0x") || t.starts_with("0X"))
+        && let Some(h) = parse_hash(t)
+    {
+        return h;
+    }
+    joaat_lower(t)
+}
+
+fn load(g: &Loaded, spec: &str) -> anyhow::Result<Input> {
+    let p = std::path::Path::new(spec);
+    if p.is_file() {
+        return load_disk_input(p);
+    }
+    input_from_entry(&g.resolve(spec)?)
+}
+
+fn placement_json(idx: &crate::game::EntityIndex, p: &Placement, dist: Option<f32>) -> Value {
+    let q = p.orientation;
+    let mut v = json!({
+        "archetype": name_of(p.archetype),
+        "position": [round2(p.position.x), round2(p.position.y), round2(p.position.z)],
+        "heading": round2(p.heading()),
+        "quaternion": [q.x, q.y, q.z, q.w],
+        "ymap": idx.ymaps[p.ymap as usize],
+        "entity_index": p.index,
+    });
+    if p.lod_level != 0 && p.lod_level != cw_meta::ymap::LODTYPE_ORPHAN_HD {
+        v["lod_level"] = json!(p.lod_level);
+    }
+    if let Some(i) = p.interior {
+        v["interior"] = json!(name_of(i));
+    }
+    if let Some(s) = p.entity_set {
+        v["entity_set"] = json!(name_of(s));
+    }
+    if let Some(d) = dist {
+        v["distance"] = json!(round2(d));
+    }
+    v
+}
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+fn is_hd(p: &Placement) -> bool {
+    p.lod_level == 0 || p.lod_level == cw_meta::ymap::LODTYPE_ORPHAN_HD
+}
+
+#[tool_router]
+impl CwServer {
+    /// New server around a (not yet opened) game.
+    pub fn new(game: Arc<Game>) -> Self {
+        Self {
+            game,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Loading state of the GTA V game data: game folder, archive / entry / archetype counts, DLC level. Call this first if other tools are slow: the first call opens the game (can take a minute)."
+    )]
+    async fn game_status(&self) -> ToolResult {
+        let cfg = self.game.config();
+        let mut v = json!({
+            "game_folder": cfg.ctx.game.as_ref().map(|p| p.display().to_string()),
+            "gen9": cfg.ctx.gen9,
+            "status": self.game.status.lock().clone(),
+            "entity_index": match self.game.entities_ready() {
+                Some(n) => json!({ "ready": true, "placements": n }),
+                None => json!({ "ready": false, "note": "built on the first find_placements / entities_near call" }),
+            },
+        });
+        match self.game.get().await {
+            Ok(g) => {
+                let idx = g.cache.index();
+                v["archives"] = json!(g.mgr.all_rpfs.len());
+                v["entries"] = json!(g.mgr.entry_count());
+                v["archetypes"] = json!(idx.archetypes.len());
+                v["ytyps"] = json!(idx.ytyps.len());
+                v["ymaps"] = json!(idx.all_ymaps.len());
+                v["dlc_level"] = json!(idx.selected_dlc);
+                v["dlc_packs"] = json!(idx.dlc_name_list.len());
+                v["load_seconds"] = json!(round2(g.load_secs));
+                v["archive_errors"] = json!(g.mgr.errors.len());
+                ok_json(v)
+            }
+            Err(e) => {
+                v["error"] = json!(format!("{e:#}"));
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    v.to_string(),
+                )]))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Search every file in the GTA V archives by glob or substring of its path. Use ext to filter by type (ydr = model, ytd = textures, yft = fragment / vehicle, ydd = drawable dictionary / ped parts, ymap = map placements, ytyp = archetype definitions, ybn = collision, awc = audio, meta / ymt = data). Results are paged."
+    )]
+    async fn find_files(&self, Parameters(a): Parameters<FindFilesArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let pat = Pattern::new(&a.pattern.to_lowercase());
+            let ext = a
+                .ext
+                .as_deref()
+                .map(|e| format!(".{}", e.trim_start_matches('.').to_lowercase()));
+            let rows: Vec<FileRow> = g
+                .mgr
+                .iter_entries()
+                .filter(|e| {
+                    let en = e.entry();
+                    en.is_file()
+                        && ext.as_deref().is_none_or(|x| en.path.ends_with(x))
+                        && pat.matches(&en.path)
+                })
+                .map(|e| row_for(&e).into())
+                .collect();
+            Ok(ok_json(page(&rows, a.offset, a.limit)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List a directory inside the game archives (like the RPF explorer). Nested .rpf files are browsed like folders. Empty path lists the top-level archives."
+    )]
+    async fn list_dir(&self, Parameters(a): Parameters<ListDirArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let t = a.path.trim().trim_matches(['\\', '/']);
+            let rows: Vec<ListRow> = if t.is_empty() {
+                root_rows(&g.mgr)
+            } else {
+                let e = g.resolve(t)?;
+                let dir = match e.nested_rpf() {
+                    Some(n) => EntryRef::root(&n),
+                    None => e,
+                };
+                if !dir.entry().is_directory() {
+                    vec![row_for(&dir)]
+                } else {
+                    list_dir(&dir, a.recursive)
+                }
+            };
+            let rows: Vec<FileRow> = rows.into_iter().map(FileRow::from).collect();
+            Ok(ok_json(page(&rows, a.offset, a.limit)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Summary of one file: models (LODs, meshes, vertex counts, shaders, bones, embedded textures), texture dictionaries (names, sizes, formats), collision, archives and other formats."
+    )]
+    async fn file_info(&self, Parameters(a): Parameters<PathArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let p = std::path::Path::new(&a.path);
+            if !p.is_file() {
+                let e = g.resolve(&a.path)?;
+                if let Some(n) = e.nested_rpf() {
+                    return Ok(ok_text(cw_cli::info::describe_rpf(&n)));
+                }
+                if e.entry().is_directory() {
+                    let files = descendants(&e).len();
+                    return Ok(ok_text(format!(
+                        "{} is a directory with {files} files (use list_dir)",
+                        e.path()
+                    )));
+                }
+                let input = input_from_entry(&e)?;
+                return Ok(ok_text(format!(
+                    "path: {}\n{}",
+                    e.path(),
+                    cw_cli::info::describe(&input)?
+                )));
+            }
+            let input = load_disk_input(p)?;
+            Ok(ok_text(cw_cli::info::describe(&input)?))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Convert a Meta / PSO / RBF file (ymap, ytyp, ymt, .meta, ...) to CodeWalker XML. Long output is returned in parts: pass offset to continue."
+    )]
+    async fn meta_to_xml(&self, Parameters(a): Parameters<XmlArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let input = load(&g, &a.path)?;
+            let xml = cw_cli::tools::to_xml(&input)?;
+            let chars: Vec<char> = xml.chars().collect();
+            let off = a.offset.unwrap_or(0).min(chars.len());
+            let max = a.max_chars.unwrap_or(20_000).clamp(1000, 200_000);
+            let end = (off + max).min(chars.len());
+            let mut s: String = chars[off..end].iter().collect();
+            if end < chars.len() {
+                s.push_str(&format!(
+                    "\n\n[truncated: {} of {} characters shown, continue with offset={end}]",
+                    end - off,
+                    chars.len()
+                ));
+            }
+            Ok(ok_text(s))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Export a model / texture dictionary / collision file as CodeWalker XML with its textures as DDS, ready to import with Sollumz in Blender (or to edit and re-import). Embedded textures are written, plus all textures of extra_ytds (for ped components the diffuse usually lives in a separate ytd such as berd_diff_003_a_uni.ytd)."
+    )]
+    async fn export_xml(&self, Parameters(a): Parameters<ExportXmlArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let out = std::path::PathBuf::from(&a.output_dir);
+            if !out.is_absolute() {
+                anyhow::bail!("output_dir must be an absolute path");
+            }
+            let input = load(&g, &a.path)?;
+            let raw = input.resource()?;
+            let stem = input.stem().to_string();
+            let tex_dir = out.join(&stem);
+            std::fs::create_dir_all(&tex_dir)?;
+            let xml = cw_resource::xml::export(&input.ext, raw, Some(&tex_dir))
+                .map_err(|e| anyhow::anyhow!("{}: {e}", input.name))?;
+            let xml_path = out.join(format!("{}.xml", input.name));
+            std::fs::write(&xml_path, &xml)?;
+            let mut extra = Vec::new();
+            for y in &a.extra_ytds {
+                let spec = if y.to_lowercase().ends_with(".ytd") || y.contains(['\\', '/']) {
+                    y.clone()
+                } else {
+                    format!("{y}.ytd")
+                };
+                let yi = load(&g, &spec)?;
+                let tex = collect_textures(&yi)?;
+                let (n, errs) = cw_cli::export::export_textures(
+                    &tex,
+                    &tex_dir,
+                    cw_cli::export::TexFormat::Dds,
+                )?;
+                extra.push(json!({
+                    "ytd": yi.game_path.clone().unwrap_or(yi.name.clone()),
+                    "textures": tex.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+                    "written": n,
+                    "errors": errs,
+                }));
+            }
+            let files: Vec<String> = std::fs::read_dir(&tex_dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            Ok(ok_json(json!({
+                "xml": xml_path.display().to_string(),
+                "texture_dir": tex_dir.display().to_string(),
+                "texture_files": files,
+                "extra_ytds": extra,
+                "xml_bytes": xml.len(),
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List the textures of a YTD, or the textures embedded in a YDR / YDD / YFT: name, size, format, mip count and data size."
+    )]
+    async fn list_textures(&self, Parameters(a): Parameters<PathArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let input = load(&g, &a.path)?;
+            let tex = collect_textures(&input)?;
+            let total: usize = tex.iter().map(|t| t.data.len()).sum();
+            let items: Vec<Value> = tex
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "width": t.width,
+                        "height": t.height,
+                        "format": t.format.name(),
+                        "mips": t.levels,
+                        "bytes": t.data.len(),
+                    })
+                })
+                .collect();
+            Ok(ok_json(json!({
+                "file": input.game_path.clone().unwrap_or(input.name.clone()),
+                "count": items.len(),
+                "total_bytes": total,
+                "textures": items,
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Look at a texture: returns it as a PNG image (downscaled, alpha kept). Use list_textures first to get names."
+    )]
+    async fn preview_texture(&self, Parameters(a): Parameters<PreviewArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let input = load(&g, &a.path)?;
+            let tex = collect_textures(&input)?;
+            let want = a.texture.to_lowercase();
+            let Some(t) = tex.iter().find(|t| t.name.to_lowercase() == want) else {
+                let names: Vec<&str> = tex.iter().map(|t| t.name.as_str()).take(40).collect();
+                anyhow::bail!(
+                    "no texture {} in {}; it has: {}",
+                    a.texture,
+                    input.name,
+                    names.join(", ")
+                );
+            };
+            let png = texture_png(t)?;
+            let max = a.max_size.unwrap_or(512).clamp(16, 2048);
+            let png = downscale_png(&png, max)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            Ok(Ok(CallToolResult::success(vec![
+                ContentBlock::text(format!(
+                    "{} from {}: {}x{} {} ({} mips)",
+                    t.name,
+                    input.name,
+                    t.width,
+                    t.height,
+                    t.format.name(),
+                    t.levels
+                )),
+                ContentBlock::image(b64, "image/png"),
+            ])))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Find which texture dictionary (YTD) holds a texture. Give txd or archetype to follow the game's lookup chain (the dictionary, its HD version and its parent dictionaries); without them only the global / resident dictionaries are checked, so use find_files on *.ytd otherwise."
+    )]
+    async fn find_texture(&self, Parameters(a): Parameters<FindTextureArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let cache = &g.cache;
+            let idx = cache.index();
+            let tex = joaat_lower(&a.texture);
+            let mut start: Option<u32> = a
+                .txd
+                .as_deref()
+                .map(|t| joaat_lower(t.trim_end_matches(".ytd")));
+            let mut asset = None;
+            if let Some(an) = &a.archetype {
+                let arch = cache
+                    .archetype(name_hash(an))
+                    .ok_or_else(|| anyhow::anyhow!("unknown archetype {an}"))?;
+                start = Some(arch.texture_dict());
+                asset = Some(arch.asset_hash());
+            }
+            let mut chain: Vec<u32> = Vec::new();
+            if let Some(s) = start {
+                for t in [asset, Some(s)].into_iter().flatten() {
+                    if let Some(hd) = cache.hd_txd_hash(t) {
+                        chain.push(hd);
+                    }
+                }
+                chain.extend(cache.texture_chain(s));
+            }
+            if let Some(&r) = idx.texture_lookup.get(&tex) {
+                chain.push(r);
+            }
+            chain.dedup();
+            let mut checked = Vec::new();
+            for txd in chain {
+                let path = cache.ytd_entry(txd).map(|e| e.path().to_string());
+                checked.push(json!({"txd": name_of(txd), "path": path}));
+                if let cw_world::LoadState::Loaded(d) = cache.load_ytd(txd)
+                    && let Some(i) = d.hashes.iter().position(|h| *h == tex)
+                    && let Some(t) = d.textures.get(i)
+                {
+                    return Ok(ok_json(json!({
+                        "found": true,
+                        "txd": name_of(txd),
+                        "path": path,
+                        "texture": {
+                            "name": t.name, "width": t.width, "height": t.height,
+                            "format": t.format.name(), "mips": t.levels,
+                        },
+                        "checked": checked,
+                    })));
+                }
+            }
+            Ok(ok_json(json!({ "found": false, "checked": checked })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Search archetypes (the game's object definitions from ytyp files: props, buildings, interiors) by name or asset name substring. Returns name, ytyp, drawable / texture dictionary, size and LOD distance."
+    )]
+    async fn search_archetypes(&self, Parameters(a): Parameters<SearchArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let q = a.query.trim().to_lowercase();
+            if q.len() < 2 {
+                anyhow::bail!("query must be at least 2 characters");
+            }
+            let found = search_archetypes(&g.cache, &q);
+            let items: Vec<Value> = found
+                .iter()
+                .map(|r| {
+                    let mut v = json!({ "name": r.name, "ytyp": r.ytyp, "hash": hex(r.hash) });
+                    if !r.asset_name.eq_ignore_ascii_case(&r.name) {
+                        v["asset_name"] = json!(r.asset_name);
+                    }
+                    if let Some(arch) = g.cache.archetype(r.hash) {
+                        let size = arch.bb_max() - arch.bb_min();
+                        v["kind"] = json!(format!("{:?}", arch.kind()).to_lowercase());
+                        v["txd"] = json!(name_of(arch.texture_dict()));
+                        v["size"] = json!([round2(size.x), round2(size.y), round2(size.z)]);
+                        v["lod_dist"] = json!(arch.lod_dist());
+                    }
+                    v
+                })
+                .collect();
+            Ok(ok_json(page(&items, a.offset, a.limit)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Everything about one archetype: ytyp, model / texture / clip / physics dictionaries and their files, bounding box and sphere, LOD distance, flags, and for interiors (MLOs) the rooms, portals and entity sets."
+    )]
+    async fn archetype_info(&self, Parameters(a): Parameters<NameArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let cache = &g.cache;
+            let h = name_hash(&a.name);
+            let arch = cache
+                .archetype(h)
+                .ok_or_else(|| anyhow::anyhow!("no archetype {} (try search_archetypes)", a.name))?;
+            let idx = cache.index();
+            let b = &arch.def.base;
+            let model_file = cache
+                .ydr_entry(arch.asset_hash())
+                .or_else(|| cache.yft_entry(arch.asset_hash()))
+                .or_else(|| {
+                    (arch.drawable_dict() != 0)
+                        .then(|| cache.ydd_entry(arch.drawable_dict()))
+                        .flatten()
+                })
+                .map(|e| e.path().to_string());
+            let txd_chain: Vec<Value> = cache
+                .texture_chain(arch.texture_dict())
+                .into_iter()
+                .map(|t| json!({"txd": name_of(t), "path": cache.ytd_entry(t).map(|e| e.path().to_string())}))
+                .collect();
+            let f = |v: Vec3| [round2(v.x), round2(v.y), round2(v.z)];
+            let mut v = json!({
+                "name": name_of(arch.hash),
+                "hash": hex(arch.hash),
+                "kind": format!("{:?}", arch.kind()).to_lowercase(),
+                "ytyp": idx.ytyps.get(&arch.ytyp_hash).map(|y| y.path.clone()),
+                "asset_name": name_of(b.asset_name),
+                "asset_type": b.asset_type,
+                "model_file": model_file,
+                "texture_dictionary": txd_chain,
+                "hd_texture_dictionary": cache.hd_txd_hash(arch.asset_hash()).map(name_of),
+                "drawable_dictionary": (b.drawable_dictionary != 0).then(|| name_of(b.drawable_dictionary)),
+                "clip_dictionary": (b.clip_dictionary != 0).then(|| name_of(b.clip_dictionary)),
+                "physics_dictionary": (b.physics_dictionary != 0).then(|| name_of(b.physics_dictionary)),
+                "bb_min": f(arch.bb_min()),
+                "bb_max": f(arch.bb_max()),
+                "bs_centre": f(arch.bs_centre()),
+                "bs_radius": round2(arch.bs_radius()),
+                "lod_dist": arch.lod_dist(),
+                "hd_texture_dist": b.hd_texture_dist,
+                "flags": hex(arch.flags()),
+                "special_attribute": b.special_attribute,
+            });
+            if let Some(m) = arch.mlo() {
+                v["interior"] = json!({
+                    "rooms": m.room_names,
+                    "portals": m.portals.len(),
+                    "entities": m.entities.len(),
+                    "entity_sets": m.entity_sets.iter().map(|s| json!({
+                        "name": name_of(s.def.name), "entities": s.entities.len()
+                    })).collect::<Vec<_>>(),
+                });
+            }
+            Ok(ok_json(v))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Find where an archetype is placed in the map: every entity in the active ymaps (and inside interiors) with position, heading (degrees, for SetEntityHeading) and quaternion. Great for building configs from real coordinates, e.g. all ATMs, vending machines or dumpsters. The first call indexes all ymaps (can take a while)."
+    )]
+    async fn find_placements(&self, Parameters(a): Parameters<PlacementArgs>) -> ToolResult {
+        let idx = match self.game.entities().await {
+            Ok(i) => i,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let q = a.archetype.trim().to_lowercase();
+            if q.len() < 2 {
+                anyhow::bail!("archetype must be at least 2 characters");
+            }
+            let names = JenkIndex::global();
+            let arch_hashes: Vec<u32> = if a.exact || q.starts_with("0x") {
+                vec![name_hash(&q)]
+            } else {
+                idx.by_archetype
+                    .keys()
+                    .copied()
+                    .filter(|h| names.get(*h).is_some_and(|n| n.to_lowercase().contains(&q)))
+                    .collect()
+            };
+            let interiors = a.include_interiors.unwrap_or(true);
+            let hd_only = a.hd_only.unwrap_or(true);
+            let near = a.near.map(Vec3::from_array);
+            let radius = a.radius.unwrap_or(100.0);
+            let mut hits: Vec<(&Placement, Option<f32>)> = arch_hashes
+                .iter()
+                .filter_map(|h| idx.by_archetype.get(h))
+                .flatten()
+                .map(|&i| &idx.items[i as usize])
+                .filter(|p| interiors || p.interior.is_none())
+                .filter(|p| !hd_only || is_hd(p))
+                .filter_map(|p| match near {
+                    Some(c) => {
+                        let d = p.position.distance(c);
+                        (d <= radius).then_some((p, Some(d)))
+                    }
+                    None => Some((p, None)),
+                })
+                .collect();
+            if near.is_some() {
+                hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            } else {
+                hits.sort_by(|a, b| {
+                    (name_of(a.0.archetype), a.0.ymap, a.0.index)
+                        .cmp(&(name_of(b.0.archetype), b.0.ymap, b.0.index))
+                });
+            }
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            for (p, _) in &hits {
+                let n = name_of(p.archetype);
+                match counts.iter_mut().find(|c| c.0 == n) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((n, 1)),
+                }
+            }
+            let items: Vec<Value> = hits.iter().map(|(p, d)| placement_json(&idx, p, *d)).collect();
+            let mut v = page(&items, a.offset, a.limit);
+            v["archetypes"] = json!(counts.into_iter().map(|(n, c)| json!({"name": n, "count": c})).collect::<Vec<_>>());
+            if items.is_empty() {
+                v["note"] = json!("no placements: check the name with search_archetypes; props spawned by scripts are not in ymaps");
+            }
+            Ok(ok_json(v))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Entities placed near a world position (nearest first): archetype, position, heading, ymap. Optionally filter by archetype name substring."
+    )]
+    async fn entities_near(&self, Parameters(a): Parameters<NearArgs>) -> ToolResult {
+        let idx = match self.game.entities().await {
+            Ok(i) => i,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let c = Vec3::new(a.x, a.y, a.z);
+            let r = a.radius.unwrap_or(25.0).clamp(0.1, 500.0);
+            let q = a.query.as_deref().map(str::to_lowercase);
+            let hd_only = a.hd_only.unwrap_or(true);
+            let mut hits: Vec<(&Placement, f32)> = idx
+                .items
+                .iter()
+                .filter(|p| !hd_only || is_hd(p))
+                .filter_map(|p| {
+                    let d = p.position.distance(c);
+                    (d <= r).then_some((p, d))
+                })
+                .filter(|(p, _)| {
+                    q.as_deref()
+                        .is_none_or(|q| name_of(p.archetype).to_lowercase().contains(q))
+                })
+                .collect();
+            hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let items: Vec<Value> = hits
+                .iter()
+                .map(|(p, d)| placement_json(&idx, p, Some(*d)))
+                .collect();
+            Ok(ok_json(page(&items, None, a.limit)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "joaat hash of strings (lowercased), as hex, unsigned and signed (for Lua / natives)."
+    )]
+    async fn hash(&self, Parameters(a): Parameters<StringsArgs>) -> ToolResult {
+        let items: Vec<Value> = a
+            .strings
+            .iter()
+            .map(|s| {
+                let h = joaat_lower(s);
+                json!({"string": s, "hex": hex(h), "unsigned": h, "signed": h as i32})
+            })
+            .collect();
+        ok_json(json!({ "hashes": items }))
+    }
+
+    #[tool(
+        description = "Reverse joaat hashes to names using all archive file names, archetype names, meta field names and the bundled string list."
+    )]
+    async fn unhash(&self, Parameters(a): Parameters<HashesArgs>) -> ToolResult {
+        // the name tables are filled while the game opens; work without it too
+        let _ = self.game.get().await;
+        cw_cli::tools::register_known_names();
+        let idx = JenkIndex::global();
+        let items: Vec<Value> = a
+            .hashes
+            .iter()
+            .map(|s| match parse_hash(s) {
+                Some(h) => {
+                    let n = idx
+                        .get(h)
+                        .or_else(|| cw_meta::meta_name(h).map(str::to_string));
+                    json!({"input": s, "hex": hex(h), "name": n})
+                }
+                None => json!({"input": s, "error": "not a hash"}),
+            })
+            .collect();
+        ok_json(json!({ "results": items }))
+    }
+
+    #[tool(
+        description = "Look up in-game text (GXT2, American English) by label: vehicle display names, help texts, notifications."
+    )]
+    async fn gxt_lookup(&self, Parameters(a): Parameters<LabelsArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        let idx = g.cache.index();
+        let items: Vec<Value> = a
+            .labels
+            .iter()
+            .map(|l| {
+                let h = if l.starts_with("0x") || l.starts_with("0X") {
+                    parse_hash(l).unwrap_or(0)
+                } else {
+                    joaat_lower(l)
+                };
+                json!({"label": l, "hex": hex(h), "text": idx.global_text.get(&h)})
+            })
+            .collect();
+        ok_json(json!({ "results": items, "strings_loaded": idx.global_text.len() }))
+    }
+}
+
+/// Shrink a PNG so its longest side is at most `max`.
+fn downscale_png(png: &[u8], max: u32) -> anyhow::Result<Vec<u8>> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)?;
+    if img.width() <= max && img.height() <= max {
+        return Ok(png.to_vec());
+    }
+    let img = img.resize(max, max, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for CwServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "codewalker-rs",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(
+                "Read-only access to an installed GTA V's files through codewalker-rs. \
+                 Paths are archive paths like x64c.rpf\\levels\\gta5\\props\\...\\prop_atm_01.ydr; \
+                 most tools also accept a bare file name. Coordinates are GTA world coordinates \
+                 (Z up), headings in degrees. Big results are paged: use offset / next_offset.",
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_parse_in_every_notation() {
+        assert_eq!(parse_hash("0xB779A091"), Some(0xB779A091));
+        assert_eq!(parse_hash("B779A091"), Some(0xB779A091));
+        assert_eq!(parse_hash("3078201489"), Some(0xB779A091));
+        assert_eq!(parse_hash("-1216765807"), Some(0xB779A091));
+        assert_eq!(parse_hash("adder"), None);
+        assert_eq!(name_hash("adder"), 0xB779A091);
+        assert_eq!(name_hash("0xB779A091"), 0xB779A091);
+    }
+
+    #[test]
+    fn paging_reports_next_offset() {
+        let items: Vec<u32> = (0..120).collect();
+        let v = page(&items, None, None);
+        assert_eq!(v["total"], 120);
+        assert_eq!(v["returned"], 50);
+        assert_eq!(v["next_offset"], 50);
+        let v = page(&items, Some(100), Some(50));
+        assert_eq!(v["returned"], 20);
+        assert!(v.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn heading_follows_yaw() {
+        let p = Placement {
+            archetype: 0,
+            position: Vec3::ZERO,
+            orientation: glam::Quat::from_rotation_z(90f32.to_radians()),
+            ymap: 0,
+            index: 0,
+            interior: None,
+            entity_set: None,
+            lod_level: 0,
+        };
+        assert!((p.heading() - 90.0).abs() < 0.01);
+        let p = Placement {
+            orientation: glam::Quat::from_rotation_z(-30f32.to_radians()),
+            ..p
+        };
+        assert!((p.heading() - 330.0).abs() < 0.01);
+    }
+}

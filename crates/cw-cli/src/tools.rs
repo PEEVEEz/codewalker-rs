@@ -122,14 +122,18 @@ pub fn hash_lines(strings: &[String]) -> Vec<String> {
 /// Populate the index with the embedded meta names, `strings.txt` and (when a game folder is
 /// configured) all archive entry names.
 pub fn prepare_unhash(sess: &mut Session) -> Result<()> {
-    cw_meta::register_meta_names();
-    let idx = JenkIndex::global();
-    idx.ensure_many(STRINGS_TXT.lines().map(str::trim).filter(|l| !l.is_empty()));
+    register_known_names();
     if sess.ctx.game.is_some() {
         // building the manager fills the global JenkIndex with all entry names
         sess.manager()?;
     }
     Ok(())
+}
+
+/// Register the embedded meta names and `strings.txt` in the global [`JenkIndex`].
+pub fn register_known_names() {
+    cw_meta::register_meta_names();
+    JenkIndex::global().ensure_many(STRINGS_TXT.lines().map(str::trim).filter(|l| !l.is_empty()));
 }
 
 /// `cw unhash`: look up each hash (hex, with or without `0x`).
