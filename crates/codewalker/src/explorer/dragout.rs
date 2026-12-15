@@ -367,12 +367,16 @@ mod win {
                 ReleaseStgMedium(&mut med);
                 v
             };
-            let want: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
-            assert_eq!(got.len(), want.len(), "{got:?}");
-            for w in &want {
+            assert_eq!(got.len(), files.len(), "{got:?}");
+            // Compare canonical paths: %TEMP% may be an 8.3 short path (`RUNNER~1`) while the
+            // shell returns the long name.
+            let canon = |p: &std::path::Path| std::fs::canonicalize(p).expect("canonicalize");
+            let got_canon: Vec<_> = got.iter().map(|g| canon(g.as_ref())).collect();
+            for w in &files {
                 assert!(
-                    got.iter().any(|g| g.eq_ignore_ascii_case(w)),
-                    "{w} not in {got:?}"
+                    got_canon.contains(&canon(w)),
+                    "{} not in {got:?}",
+                    w.display()
                 );
             }
         }
