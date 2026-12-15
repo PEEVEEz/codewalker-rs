@@ -1112,14 +1112,14 @@ pub(crate) fn build_geometry_bvh(b: &mut Bounds) {
             let mut poly = g.polygons[tag];
             newmats.push(g.polygon_material_indices.get(tag).copied().unwrap_or(0));
             if let BoundPolygon::Triangle(t) = &mut poly {
-                for k in 0..3 {
-                    let e = t.edge_index[k] as usize;
+                for slot in t.edge_index.iter_mut() {
+                    let e = *slot as usize;
                     let ei = if e < lookup.len() {
                         lookup[e] as i32
                     } else {
                         -1
                     };
-                    t.edge_index[k] = pack_edge_index(ei);
+                    *slot = pack_edge_index(ei);
                 }
             }
             newpolys.push(poly);

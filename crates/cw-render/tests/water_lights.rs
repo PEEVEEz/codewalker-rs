@@ -251,7 +251,9 @@ fn trees_lod_billboard_faces_the_camera() {
     };
     let target = r.create_target(w, h);
     let green = |img: &[u8]| {
-        img.chunks_exact(4)
+        img.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[1] > p[0] + 30 && p[1] > p[2] + 30)
             .count()
     };

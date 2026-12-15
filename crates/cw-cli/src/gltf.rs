@@ -268,7 +268,7 @@ pub fn write_obj(scene: &Scene, mtl_name: &str) -> (String, String) {
                     let _ = writeln!(obj, "vn {} {} {}", n[0], n[1], n[2]);
                 }
             }
-            for t in p.indices.chunks_exact(3) {
+            for t in p.indices.as_chunks::<3>().0 {
                 let f = |i: u32| {
                     let v = vbase + i as usize;
                     match (has_uv, has_n) {

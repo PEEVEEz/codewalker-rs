@@ -1538,7 +1538,7 @@ fn rbf_write_node(sb: &mut String, ind: usize, rs: &RbfStructure) {
                         }
                     }
                     Some("short_array") => {
-                        for c in bytes.chunks_exact(2) {
+                        for c in bytes.as_chunks::<2>().0 {
                             indent(sb, cind);
                             let _ = writeln!(sb, "{}", u16::from_le_bytes([c[0], c[1]]));
                         }

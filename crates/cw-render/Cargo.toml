@@ -8,7 +8,6 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-cw-core.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 log.workspace = true

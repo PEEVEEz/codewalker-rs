@@ -741,7 +741,7 @@ fn texture_stats() {
         let n = (w * h) as f64;
         let mut s = [0f64; 4];
         let mut opaque = 0usize;
-        for p in px.chunks_exact(4) {
+        for p in px.as_chunks::<4>().0 {
             for k in 0..4 {
                 s[k] += p[k] as f64;
             }

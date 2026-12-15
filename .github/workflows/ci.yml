@@ -22,7 +22,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned so new clippy lints in a new Rust release don't break CI; bump on purpose.
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2

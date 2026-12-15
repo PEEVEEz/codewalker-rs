@@ -97,8 +97,10 @@ fn renders_cloud_layers() {
     }
     // the cloud colour is strongly red: count pixels that became redder than the sky
     let reddened = base
-        .chunks_exact(4)
-        .zip(img.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(img.as_chunks::<4>().0.iter())
         .filter(|(a, b)| b[0] as i32 - a[0] as i32 > 25 && (b[0] as i32 - b[2] as i32) > 40)
         .count();
     assert!(

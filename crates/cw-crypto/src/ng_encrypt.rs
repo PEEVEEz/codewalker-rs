@@ -102,7 +102,7 @@ impl NgEncryptTables {
     /// `EncryptNG(data, key)`: encrypt all whole 16 byte blocks in place; a trailing partial block is untouched.
     pub fn encrypt(&self, data: &mut [u8], key: &[u8; NG_KEY_LEN]) {
         let words = key_words(key);
-        for chunk in data.chunks_exact_mut(16) {
+        for chunk in data.as_chunks_mut::<16>().0 {
             let mut b = [0u8; 16];
             b.copy_from_slice(chunk);
             chunk.copy_from_slice(&self.encrypt_block(&b, &words));

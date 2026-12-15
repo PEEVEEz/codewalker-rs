@@ -73,8 +73,8 @@ fn scan_can_cut(input: &TextureInput) -> bool {
     match input.format {
         // no alpha channel: sampling gives 1
         TexFormat::Bc4 | TexFormat::Bc5 => false,
-        TexFormat::Rgba8 => d.chunks_exact(4).any(|p| p[3] <= CUT_ALPHA),
-        TexFormat::Bc1 => d.chunks_exact(8).any(|b| {
+        TexFormat::Rgba8 => d.as_chunks::<4>().0.iter().any(|p| p[3] <= CUT_ALPHA),
+        TexFormat::Bc1 => d.as_chunks::<8>().0.iter().any(|b| {
             // transparent black texels exist with colour 0 <= colour 1 and the index 3
             let c0 = u16::from_le_bytes([b[0], b[1]]);
             let c1 = u16::from_le_bytes([b[2], b[3]]);
@@ -85,9 +85,11 @@ fn scan_can_cut(input: &TextureInput) -> bool {
         }),
         // 4 bit alpha: 5 / 15 is above the test, 4 / 15 is not
         TexFormat::Bc2 => d
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .any(|b| b[..8].iter().any(|&v| (v & 15) <= 4 || (v >> 4) <= 4)),
-        TexFormat::Bc3 => d.chunks_exact(16).any(|b| {
+        TexFormat::Bc3 => d.as_chunks::<16>().0.iter().any(|b| {
             let (a0, a1) = (b[0], b[1]);
             if a0 > a1 {
                 // 8 interpolated values between the endpoints: the smallest is a1

@@ -1056,8 +1056,8 @@ impl VehiclesViewer {
                             egui::ComboBox::from_id_salt("colset")
                                 .selected_text(format!("{} / {n}", cs + 1))
                                 .show_ui(ui, |ui| {
-                                    for i in 0..n {
-                                        let label = describe_set(cat, &v.colors[i].indices);
+                                    for (i, set) in v.colors.iter().enumerate().take(n) {
+                                        let label = describe_set(cat, &set.indices);
                                         ui.selectable_value(
                                             &mut cs,
                                             i,

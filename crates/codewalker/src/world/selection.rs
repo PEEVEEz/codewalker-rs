@@ -597,7 +597,7 @@ pub fn drawable_tri_mesh(base: &DrawableBase) -> TriMesh {
         for m in list {
             for g in &m.geometries {
                 let Ok(mesh) = g.decode_mesh() else { continue };
-                for i in mesh.indices.chunks_exact(3) {
+                for i in mesh.indices.as_chunks::<3>().0 {
                     let (a, b, c) = (i[0] as usize, i[1] as usize, i[2] as usize);
                     if let (Some(&a), Some(&b), Some(&c)) = (
                         mesh.positions.get(a),
@@ -1383,9 +1383,14 @@ fn pick_lod_lights(c: &PickCtx) -> Option<Hit> {
             .lod_light_directions
             .len()
             .min(parent.distant_lod_light_positions.len());
-        for i in 0..n {
+        for (i, &pos) in parent
+            .distant_lod_light_positions
+            .iter()
+            .enumerate()
+            .take(n)
+        {
             let item = ItemRef::LodLight { ymap: *h, index: i };
-            let p = edited_pos(c, &item, parent.distant_lod_light_positions[i]);
+            let p = edited_pos(c, &item, pos);
             let dist = (p - c.cam).length();
             if dist > 400.0 {
                 continue;

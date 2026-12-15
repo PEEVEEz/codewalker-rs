@@ -73,7 +73,9 @@ impl ImageViewer {
         let m = WatermapFile::from_bytes(&file.bytes).map_err(|e| format!("{}: {e}", file.name))?;
         let (w, h) = (m.width as u32, m.height as u32);
         let rgba = gray_to_rgba(&m.to_grayscale(), (w * h) as usize)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 if p[0] > 0 {
                     [40, 120, 220, 255]

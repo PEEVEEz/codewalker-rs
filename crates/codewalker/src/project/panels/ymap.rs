@@ -374,7 +374,9 @@ pub fn occlude_model_panel(ui: &mut egui::Ui, cx: &mut PanelCtx<'_>, m: &mut Occ
         ui.strong("Triangles");
         let mut tris: Vec<[Vec3; 3]> = g
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 let v = |i: u8| g.vertices.get(i as usize).copied().unwrap_or_default();
                 [v(t[0]), v(t[1]), v(t[2])]

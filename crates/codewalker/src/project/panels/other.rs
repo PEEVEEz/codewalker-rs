@@ -125,15 +125,13 @@ pub fn bound_poly_panel(ui: &mut egui::Ui, cx: &mut PanelCtx<'_>, p: &mut BoundP
     grid(ui, "bound_poly", |ui| match p {
         BoundPolygon::Triangle(t) => {
             row(ui, "Area:", |ui| c |= f32_edit(ui, &mut t.tri_area));
-            for i in 0..3 {
+            for (i, idx) in t.tri_index.iter_mut().enumerate() {
                 row(ui, &format!("Vertex {}:", i + 1), |ui| {
-                    c |= int_edit(ui, &mut t.tri_index[i])
+                    c |= int_edit(ui, idx)
                 });
             }
-            for i in 0..3 {
-                row(ui, &format!("Edge {}:", i + 1), |ui| {
-                    c |= int_edit(ui, &mut t.edge_index[i])
-                });
+            for (i, idx) in t.edge_index.iter_mut().enumerate() {
+                row(ui, &format!("Edge {}:", i + 1), |ui| c |= int_edit(ui, idx));
             }
         }
         BoundPolygon::Sphere(s) => {
@@ -150,9 +148,9 @@ pub fn bound_poly_panel(ui: &mut egui::Ui, cx: &mut PanelCtx<'_>, p: &mut BoundP
             row(ui, "Radius:", |ui| c |= f32_edit(ui, &mut s.capsule_radius));
         }
         BoundPolygon::Box(s) => {
-            for i in 0..4 {
+            for (i, idx) in s.box_index.iter_mut().enumerate() {
                 row(ui, &format!("Vertex {}:", i + 1), |ui| {
-                    c |= int_edit(ui, &mut s.box_index[i])
+                    c |= int_edit(ui, idx)
                 });
             }
         }

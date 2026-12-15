@@ -740,7 +740,9 @@ mod tests {
 
     fn tris_of(g: &cw_meta::ymap::OccludeModelData) -> Vec<[Vec3; 3]> {
         g.indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|k| {
                 [
                     g.vertices[k[0] as usize],

@@ -2332,7 +2332,7 @@ fn texture_slots(m: &MeshInput) -> Vec<(&TextureInput, bool)> {
 fn make_edges(device: &wgpu::Device, indices: &[u32]) -> (wgpu::Buffer, u32) {
     let mut seen = HashSet::new();
     let mut lines: Vec<u32> = Vec::new();
-    for t in indices.chunks_exact(3) {
+    for t in indices.as_chunks::<3>().0 {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             if seen.insert((a.min(b), a.max(b))) {
                 lines.extend_from_slice(&[a, b]);
@@ -2448,7 +2448,7 @@ fn prep_mesh(m: &MeshInput) -> Option<MeshCpu<'_>> {
         (0..(nv - nv % 3) as u32).collect()
     } else {
         let mut v = Vec::with_capacity(m.indices.len());
-        for t in m.indices.chunks_exact(3) {
+        for t in m.indices.as_chunks::<3>().0 {
             if t.iter().all(|&i| (i as usize) < nv) {
                 v.extend_from_slice(t);
             }
@@ -2524,7 +2524,7 @@ fn add_box(out: &mut Vec<LineVertex>, b: &Aabb, m: &Mat4, color: [u8; 4]) {
 /// Smooth vertex normals from area weighted face normals.
 pub fn generate_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
     let mut n = vec![Vec3::ZERO; positions.len()];
-    for t in indices.chunks_exact(3) {
+    for t in indices.as_chunks::<3>().0 {
         let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
         if a >= positions.len() || b >= positions.len() || c >= positions.len() {
             continue;

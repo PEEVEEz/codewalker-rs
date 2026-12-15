@@ -90,7 +90,7 @@ fn renders_sky_model_lines_and_picks() {
     }
 
     // everything is opaque
-    assert!(img.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(img.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     // centre of the red quad (not covered by glass? glass is 2x2 in the middle, so check outside it)
     let red = px(&img, w, w / 2 + 25, h / 2);
     assert!(
@@ -110,7 +110,9 @@ fn renders_sky_model_lines_and_picks() {
     assert!(top[2] > top[0], "sky should be bluish: {top:?}");
     // the green overlay line is somewhere on screen
     assert!(
-        img.chunks_exact(4)
+        img.as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[1] > 200 && p[0] < 80 && p[2] < 80)
     );
     assert!(r.stats.instances_drawn == 2 && r.stats.draw_calls >= 2);

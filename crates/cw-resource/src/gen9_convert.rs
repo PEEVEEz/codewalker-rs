@@ -180,8 +180,8 @@ impl FragGlassWindow {
     /// Add the 416 byte gen9 glass window block (`FragGlassWindow.Write` with `IsGen9`).
     pub(crate) fn write_block_gen9(&self, b: &mut ResourceBuilder) -> Result<BlockId> {
         let mut w = BlockWriter::with_capacity(416);
-        for i in 0..3 {
-            w.vec3(self.projection_rows[i]);
+        for row in self.projection_rows {
+            w.vec3(row);
             w.u32(0x7f80_0001);
         }
         for f in self.unknown_floats_30h {

@@ -514,7 +514,9 @@ fn parse_object(n: Node<'_, '_>) -> CutObject {
         BlockingBounds => {
             let f: Vec<f32> = raw_numbers(n, "vCorners");
             o.corners = f
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| Vec3::new(c[0], c[1], c[2]))
                 .collect();
             o.height = child_f32(n, "fHeight");

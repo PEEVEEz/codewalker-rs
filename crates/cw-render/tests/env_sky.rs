@@ -91,7 +91,7 @@ fn sky_dome_renders_day_and_night() {
     r.render(&target, &cam, &scene, &opts);
     let day = r.read_pixels(&target);
     dump("env_day", &day, w, h);
-    assert!(day.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(day.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     let top = px(&day, w, w / 2, 3);
     let bottom = px(&day, w, w / 2, h - 3);
     assert!(top[2] > top[0], "day sky is blue: {top:?}");

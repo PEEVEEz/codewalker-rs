@@ -206,8 +206,7 @@ impl World {
                 continue;
             }
             let base = tree.ymap_base[slot];
-            for n in base..base + tree.ymap_len[slot] {
-                let node = &tree.nodes[n];
+            for (n, node) in (base..).zip(&tree.nodes[base..base + tree.ymap_len[slot]]) {
                 if spec.dynamic_lod {
                     if node.parent.is_none() {
                         self.lod_rec(n, cam, &spec, opts, &mut drawables, &mut emitted, &mut out);

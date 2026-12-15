@@ -316,11 +316,15 @@ fn renders_world_effects() {
         save(&mut r, &dir, "fx_night.png", &night, w, h);
     }
     let bright = night
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 200 && p[1] > 150)
         .count();
     let bright_day = img
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 200 && p[1] > 150 && p[2] < 160)
         .count();
     assert!(

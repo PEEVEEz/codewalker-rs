@@ -31,7 +31,7 @@ pub use ng_encrypt::{NgEncryptTables, encrypt_ng};
 /// A trailing partial block is left untouched.
 pub fn decrypt_aes(data: &mut [u8], key: &[u8; 32]) {
     let cipher = Aes256::new(GenericArray::from_slice(key));
-    for chunk in data.chunks_exact_mut(16) {
+    for chunk in data.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
     }
 }
@@ -39,7 +39,7 @@ pub fn decrypt_aes(data: &mut [u8], key: &[u8; 32]) {
 /// `GTACrypto.EncryptAESData`: AES-256 ECB encrypt the whole 16 byte blocks of `data` in place.
 pub fn encrypt_aes(data: &mut [u8], key: &[u8; 32]) {
     let cipher = Aes256::new(GenericArray::from_slice(key));
-    for chunk in data.chunks_exact_mut(16) {
+    for chunk in data.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
 }

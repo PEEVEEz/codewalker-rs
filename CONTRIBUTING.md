@@ -43,6 +43,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+CI pins its Rust version (see `.github/workflows/ci.yml`), because each Rust release adds new clippy lints. If
+CI reports a lint you don't see locally, run clippy with the same version, for example
+`rustup toolchain install 1.100` and then `cargo +1.100 clippy --workspace --all-targets -- -D warnings`.
+
 ### Tests with game files
 
 Some tests read real game files. They are marked `#[ignore]` and only run when you ask for them, with `GTA_FOLDER`

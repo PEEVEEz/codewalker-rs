@@ -92,7 +92,7 @@ impl TextureViewer {
         }
         let mut px = d.rgba.clone();
         if !self.alpha {
-            for p in px.chunks_exact_mut(4) {
+            for p in px.as_chunks_mut::<4>().0.iter_mut() {
                 p[3] = 255;
             }
         }

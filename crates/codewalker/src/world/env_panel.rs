@@ -625,7 +625,8 @@ mod headless_tests {
                 let px = r.read_pixels(&target);
                 save(&format!("sky_{name}_{view}"), &px, w, h);
                 let (dots, run) = bright_dots(&px, w, h, h);
-                let mean = px.chunks_exact(4).map(lum).sum::<f32>() / (w * h) as f32;
+                let mean =
+                    px.as_chunks::<4>().0.iter().map(|p| lum(p)).sum::<f32>() / (w * h) as f32;
                 println!("{name} {view}: mean {mean:.1}, {dots} star pixels, mean run {run:.2}");
                 report.push((name, view, dots, run));
             }

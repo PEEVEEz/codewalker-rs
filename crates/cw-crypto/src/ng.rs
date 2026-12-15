@@ -89,7 +89,7 @@ pub fn decrypt_block(block: &[u8; 16], key: &[u32; 68], tables: &NgTables) -> [u
 /// Convert a 272 byte key to 68 u32 (little endian, like `Buffer.BlockCopy`).
 pub fn key_words(key: &[u8; NG_KEY_LEN]) -> [u32; 68] {
     let mut w = [0u32; 68];
-    for (i, c) in key.chunks_exact(4).enumerate() {
+    for (i, c) in key.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
     }
     w
@@ -98,7 +98,7 @@ pub fn key_words(key: &[u8; NG_KEY_LEN]) -> [u32; 68] {
 /// Decrypt all whole 16 byte blocks of `data` in place; a trailing partial block is left as is.
 pub fn decrypt(data: &mut [u8], key: &[u8; NG_KEY_LEN], tables: &NgTables) {
     let words = key_words(key);
-    for chunk in data.chunks_exact_mut(16) {
+    for chunk in data.as_chunks_mut::<16>().0 {
         let mut b = [0u8; 16];
         b.copy_from_slice(chunk);
         chunk.copy_from_slice(&decrypt_block(&b, &words, tables));

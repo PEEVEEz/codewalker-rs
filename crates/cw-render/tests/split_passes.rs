@@ -147,13 +147,15 @@ fn split_passes_draw_the_same_image() {
             images.push(px);
         }
         let differ = images[0]
-            .chunks_exact(4)
-            .zip(images[1].chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(images[1].as_chunks::<4>().0.iter())
             .filter(|(a, b)| a != b)
             .count();
         assert_eq!(differ, 0, "deferred {deferred}: pixels differ");
         // not an empty image
-        let distinct: std::collections::HashSet<_> = images[0].chunks_exact(4).collect();
+        let distinct: std::collections::HashSet<_> = images[0].as_chunks::<4>().0.iter().collect();
         assert!(
             distinct.len() > 20,
             "deferred {deferred}: {}",

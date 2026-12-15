@@ -197,7 +197,12 @@ impl GtaKeys {
         hash_lut.copy_from_slice(&b[pos..pos + MAGIC_LUT]);
         pos += MAGIC_LUT;
         let mut awc_key = [0u32; 4];
-        for (i, c) in b[pos..pos + MAGIC_AWC].chunks_exact(4).enumerate() {
+        for (i, c) in b[pos..pos + MAGIC_AWC]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
             awc_key[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
         Ok(GtaKeys {
@@ -283,7 +288,7 @@ impl GtaKeys {
                 Error::invalid(format!("NG decrypt table {idx} not found in executable"))
             })?;
             let (i, j) = (idx / 16, idx % 16);
-            for (k, c) in t.chunks_exact(4).enumerate() {
+            for (k, c) in t.as_chunks::<4>().0.iter().enumerate() {
                 tables[i][j][k] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
@@ -356,7 +361,7 @@ impl GtaKeys {
         hash_lut.copy_from_slice(&data[pos..pos + 256]);
         pos += 256;
         let mut awc_key = [0u32; 4];
-        for (i, c) in data[pos..pos + 16].chunks_exact(4).enumerate() {
+        for (i, c) in data[pos..pos + 16].as_chunks::<4>().0.iter().enumerate() {
             awc_key[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
         Ok(GtaKeys {
@@ -411,7 +416,9 @@ pub fn name_hash(lut: &[u8; 256], text: &str) -> u32 {
 }
 
 fn read_ng_keys(b: &[u8]) -> Vec<[u8; NG_KEY_LEN]> {
-    b.chunks_exact(NG_KEY_LEN)
+    b.as_chunks::<NG_KEY_LEN>()
+        .0
+        .iter()
         .take(NG_KEY_COUNT)
         .map(|c| {
             let mut k = [0u8; NG_KEY_LEN];
@@ -426,7 +433,7 @@ fn read_ng_tables(b: &[u8]) -> Box<NgTables> {
         .into_boxed_slice()
         .try_into()
         .expect("fixed size");
-    for (i, c) in b.chunks_exact(4).enumerate() {
+    for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
         let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         t[i / 4096][(i / 256) % 16][i % 256] = v;
     }

@@ -130,7 +130,7 @@ impl App {
         // semi-transparent pane (blend) and cutout fence in one model
         let fence_tex = {
             let mut px = checker(32, 4, [255, 255, 255], [0, 0, 0]);
-            for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if p[0] == 0 && (i % 7) < 7 {
                     p[3] = 0;
                 }

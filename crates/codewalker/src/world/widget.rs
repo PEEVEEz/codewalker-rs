@@ -1733,7 +1733,11 @@ mod tests {
 
     /// Pixels of exactly this display colour.
     fn count_rgb(img: &[u8], rgb: [u8; 3]) -> usize {
-        img.chunks_exact(4).filter(|p| p[..3] == rgb).count()
+        img.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[..3] == rgb)
+            .count()
     }
 
     #[test]

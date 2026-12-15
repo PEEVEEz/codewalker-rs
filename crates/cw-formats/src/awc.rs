@@ -15,7 +15,9 @@ pub fn decrypt_rsxxtea(data: &mut [u8], key: &[u32; 4]) {
         return;
     }
     let mut blocks: Vec<u32> = data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let mut b = blocks[0];
@@ -34,7 +36,7 @@ pub fn decrypt_rsxxtea(data: &mut [u8], key: &[u32; 4]) {
             break;
         }
     }
-    for (c, v) in data.chunks_exact_mut(4).zip(blocks) {
+    for (c, v) in data.as_chunks_mut::<4>().0.iter_mut().zip(blocks) {
         c.copy_from_slice(&v.to_le_bytes());
     }
 }
@@ -46,7 +48,9 @@ pub fn encrypt_rsxxtea(data: &mut [u8], key: &[u32; 4]) {
         return;
     }
     let mut blocks: Vec<u32> = data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let mut rounds = 6 + 52 / n;
@@ -67,7 +71,7 @@ pub fn encrypt_rsxxtea(data: &mut [u8], key: &[u32; 4]) {
             break;
         }
     }
-    for (c, v) in data.chunks_exact_mut(4).zip(blocks) {
+    for (c, v) in data.as_chunks_mut::<4>().0.iter_mut().zip(blocks) {
         c.copy_from_slice(&v.to_le_bytes());
     }
 }
@@ -825,7 +829,9 @@ impl AwcFile {
     /// PCM samples (mono, i16) of a stream.
     pub fn pcm_samples(&self, idx: usize) -> Vec<i16> {
         self.pcm_data(idx)
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect()
     }

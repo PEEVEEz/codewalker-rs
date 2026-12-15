@@ -632,7 +632,9 @@ impl BoundGeometry {
         let dequant = |ptr: u64, count: u32| -> Result<Vec<Vec3>> {
             let raw = r.i16s(ptr, count as usize * 3)?;
             Ok(raw
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) * q)
                 .collect())
         };
@@ -641,7 +643,9 @@ impl BoundGeometry {
         if g.polygons_count > 0 && g.polygons_pointer != 0 {
             let data = r.slice(g.polygons_pointer, g.polygons_count as usize * 16)?;
             g.polygons = data
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .map(|ch| {
                     let mut raw = [0u8; 16];
                     raw.copy_from_slice(ch);

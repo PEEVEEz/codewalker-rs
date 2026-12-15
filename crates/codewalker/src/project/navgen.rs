@@ -235,8 +235,8 @@ impl VertexGrid {
         let last = offset + self.counts[c];
         let mut minz = f32::MAX;
         let mut mini = -1;
-        for i in offset..last {
-            let dz = (self.vertices[i].position.z - z).abs();
+        for (i, v) in (offset..).zip(&self.vertices[offset..last]) {
+            let dz = (v.position.z - z).abs();
             if dz < thresh && dz < minz {
                 minz = dz;
                 mini = i as i32;

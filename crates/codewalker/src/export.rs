@@ -256,7 +256,7 @@ pub fn export_obj(
                         let _ = writeln!(obj, "vn {} {} {}", v.x, v.z, -v.y);
                     }
                 }
-                for tri in md.indices.chunks_exact(3) {
+                for tri in md.indices.as_chunks::<3>().0 {
                     let f = |i: u32| {
                         let k = vbase + i as usize;
                         match (has_uv, has_n) {

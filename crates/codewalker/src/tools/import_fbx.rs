@@ -188,26 +188,34 @@ fn read_prop(r: &mut Rd<'_>) -> Result<Prop, String> {
         b'L' => Prop::I64(r.u64()? as i64),
         b'f' => Prop::F32s(
             read_array(r, 4)?
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect(),
         ),
         b'd' => Prop::F64s(
             read_array(r, 8)?
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_le_bytes(*c))
                 .collect(),
         ),
         b'l' => Prop::I64s(
             read_array(r, 8)?
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .collect(),
         ),
         b'i' => Prop::I32s(
             read_array(r, 4)?
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
                 .collect(),
         ),
         b'b' => Prop::Bools(read_array(r, 1)?),

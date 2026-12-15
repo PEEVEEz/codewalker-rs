@@ -412,8 +412,8 @@ impl FragGlassWindow {
                 0x7f80_0001
             }
         };
-        for i in 0..3 {
-            w.vec3(self.projection_rows[i]);
+        for (i, row) in self.projection_rows.into_iter().enumerate() {
+            w.vec3(row);
             w.u32(flag(i * 16 + 12));
         }
         for f in self.unknown_floats_30h {

@@ -100,8 +100,8 @@ impl MetaStruct for CMapData {
         m.time_cycle_modifiers = rd_arr(r, 224)?;
         m.car_generators = rd_arr(r, 240)?;
         // CLODLight (136 bytes): arrays at +8, +24, ... +120 (8 arrays of 16 bytes)
-        for i in 0..8 {
-            m.lod_lights_soa[i] = rd_arr(r, 256 + 8 + i * 16)?;
+        for (i, soa) in m.lod_lights_soa.iter_mut().enumerate() {
+            *soa = rd_arr(r, 256 + 8 + i * 16)?;
         }
         // CDistantLODLight (48 bytes) at 392: position@8, RGBI@24, numStreetLights@40, category@42
         m.distant_lod_lights_soa_position = rd_arr(r, 392 + 8)?;

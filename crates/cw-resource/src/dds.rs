@@ -616,7 +616,12 @@ pub fn decode_rgba8(tex: &Texture, mip: usize) -> Result<(u32, u32, Vec<u8>)> {
         TextureFormat::A8R8G8B8 | TextureFormat::X8R8G8B8 => {
             let opaque = tex.format == TextureFormat::X8R8G8B8;
             check_len(src, npx * 4)?;
-            for (o, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            for (o, s) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0.iter())
+            {
                 o.copy_from_slice(&[s[2], s[1], s[0], if opaque { 255 } else { s[3] }]);
             }
         }
@@ -627,7 +632,12 @@ pub fn decode_rgba8(tex: &Texture, mip: usize) -> Result<(u32, u32, Vec<u8>)> {
         TextureFormat::A1R5G5B5 => {
             check_len(src, npx * 2)?;
             let ex = |v: u16| ((v as u32 * 255 + 15) / 31) as u8;
-            for (o, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(2)) {
+            for (o, s) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0.iter())
+            {
                 let v = u16::from_le_bytes([s[0], s[1]]);
                 o.copy_from_slice(&[
                     ex((v >> 10) & 31),
@@ -639,13 +649,13 @@ pub fn decode_rgba8(tex: &Texture, mip: usize) -> Result<(u32, u32, Vec<u8>)> {
         }
         TextureFormat::L8 => {
             check_len(src, npx)?;
-            for (o, &s) in out.chunks_exact_mut(4).zip(src) {
+            for (o, &s) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
                 o.copy_from_slice(&[s, s, s, 255]);
             }
         }
         TextureFormat::A8 => {
             check_len(src, npx)?;
-            for (o, &s) in out.chunks_exact_mut(4).zip(src) {
+            for (o, &s) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
                 o.copy_from_slice(&[s, s, s, 255]);
             }
         }
