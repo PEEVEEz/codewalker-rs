@@ -1111,7 +1111,7 @@ pub fn item_label(p: &Project, r: ItemRef) -> String {
                 .and_then(|e| e.data.scenario())
                 .and_then(|s| s.lookups.type_names.get(pt.type_id as usize).cloned())
                 .unwrap_or_default();
-            format!("{}: {}", r.index, ty)
+            format!("MyPoint: {ty}")
         }
         ItemValue::ScenarioNode(n) => format!("{}: {}", r.index, n.scenario_type),
         ItemValue::ScenarioEdge(e) => format!("{}: {} -> {}", r.index, e.from, e.to),

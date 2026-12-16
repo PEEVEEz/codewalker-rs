@@ -12,7 +12,7 @@ use super::config::{ExplorerConfig, ExplorerTheme, ViewKind};
 use super::dialogs::{Answer, Dialog};
 use super::edit::{self, EditTarget, Op};
 use super::{Explorer, ListItem, Location, Target};
-use crate::filetype::format_size;
+use crate::filetype::{ViewMode, extension, file_type, format_size};
 use crate::game::Pending;
 use crate::toasts::Toasts;
 use crate::viewers::AppAction;
@@ -44,6 +44,8 @@ pub enum Ask {
     ReplaceMods(Tgt),
     /// Convert the archive to OPEN encryption before running the operation.
     Convert(Tgt, Op),
+    /// Save a file from a viewer into a base game archive (not in the mods folder).
+    Save(Tgt, Op),
     /// Information only.
     #[allow(dead_code)] // kept for parity/state; not read yet
     Info,
@@ -135,6 +137,8 @@ pub struct EditState {
     pub filter: bool,
     /// Files dropped onto the window.
     pub drops: Vec<(PathBuf, bool)>,
+    /// The running job comes from a viewer: keep showing the current folder afterwards.
+    pub keep_location: bool,
     started: bool,
 }
 
@@ -170,8 +174,22 @@ fn item_path(it: &ListItem) -> Option<String> {
     }
 }
 
-/// Draw the edit-related part of the list context menu.
-pub fn context_extra(
+/// One context menu item: draws it, records the command and closes the menu when clicked.
+fn mi(out: &mut Option<Cmd>, ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str, c: Cmd) {
+    let mut b = egui::Button::new(label);
+    if !keys.is_empty() {
+        b = b.shortcut_text(keys);
+    }
+    if ui.add_enabled(enabled, b).clicked() {
+        *out = Some(c);
+        ui.close();
+    }
+}
+
+/// Draw the list context menu in the order and wording of CodeWalker's `ListContextMenu`
+/// (`ExploreForm.Designer.cs`); items that do not apply are disabled, edit items only appear in
+/// edit mode outside search results. Our extra items follow after a separator.
+pub fn context_menu(
     ui: &mut egui::Ui,
     st: &EditState,
     items: &[ListItem],
@@ -179,110 +197,238 @@ pub fn context_extra(
     in_search: bool,
 ) -> Option<Cmd> {
     let mut out = None;
+    let first = sel.first().and_then(|&i| items.get(i))?;
     let single = sel.len() == 1;
+    let is_file = matches!(first.target, Target::File(_));
+    let ext = extension(&first.name);
+    let ft = file_type(&first.name);
     let any_file = sel.iter().any(|&i| {
         items
             .get(i)
             .is_some_and(|it| matches!(it.target, Target::File(_)))
     });
-    ui.separator();
-    ui.menu_button("New", |ui| {
-        let en = st.edit_mode && !in_search;
-        if ui.add_enabled(en, egui::Button::new("Folder...")).clicked() {
-            out = Some(Cmd::NewFolder);
-            ui.close();
-        }
-        if ui
-            .add_enabled(en, egui::Button::new("RPF Archive..."))
-            .clicked()
-        {
-            out = Some(Cmd::NewRpf);
-            ui.close();
-        }
-        if ui
-            .add_enabled(en, egui::Button::new("YTD File..."))
-            .clicked()
-        {
-            out = Some(Cmd::NewYtd);
-            ui.close();
-        }
+    let any_extractable = sel.iter().any(|&i| {
+        items
+            .get(i)
+            .is_some_and(|it| matches!(it.target, Target::File(_) | Target::Dir(_)))
     });
+    let edit = st.edit_mode && !in_search;
+    let leg = Cmd::Legacy;
+    mi(
+        &mut out,
+        ui,
+        single && is_file && ft.view != ViewMode::Hex,
+        "View...",
+        "Ctrl+P",
+        leg(MenuAction::View),
+    );
+    mi(
+        &mut out,
+        ui,
+        single && is_file,
+        "View Hex...",
+        "Ctrl+H",
+        leg(MenuAction::ViewHex),
+    );
+    ui.separator();
+    mi(
+        &mut out,
+        ui,
+        single && is_file && ft.xml,
+        "Export XML...",
+        "Ctrl+S",
+        leg(MenuAction::ExportXml),
+    );
+    mi(
+        &mut out,
+        ui,
+        any_extractable,
+        "Extract Raw...",
+        "Ctrl+E",
+        leg(MenuAction::ExtractRaw),
+    );
+    mi(
+        &mut out,
+        ui,
+        any_file,
+        "Extract Uncompressed...",
+        "",
+        leg(MenuAction::ExtractUncompressed),
+    );
+    mi(
+        &mut out,
+        ui,
+        !items.is_empty(),
+        "Extract All...",
+        "Ctrl+Shift+E",
+        leg(MenuAction::ExtractAll),
+    );
+    ui.separator();
+    if edit {
+        ui.menu_button("New", |ui| {
+            mi(&mut out, ui, true, "Folder...", "", Cmd::NewFolder);
+            mi(&mut out, ui, true, "RPF Archive...", "", Cmd::NewRpf);
+            mi(&mut out, ui, true, "YTD File...", "", Cmd::NewYtd);
+        });
+        mi(&mut out, ui, true, "Import FBX...", "", Cmd::ImportFbx);
+        mi(
+            &mut out,
+            ui,
+            true,
+            "Import XML...",
+            "Shift+Ins",
+            Cmd::ImportXml,
+        );
+        mi(&mut out, ui, true, "Import Raw...", "Ins", Cmd::ImportRaw);
+        ui.separator();
+    }
+    mi(&mut out, ui, any_file, "Copy", "Ctrl+C", Cmd::Copy);
+    mi(
+        &mut out,
+        ui,
+        true,
+        "Copy Path",
+        "Ctrl+Shift+C",
+        Cmd::CopyPath,
+    );
+    mi(&mut out, ui, true, "Copy File List", "", Cmd::CopyFileList);
+    if st.edit_mode {
+        mi(
+            &mut out,
+            ui,
+            !st.clipboard.is_empty(),
+            "Paste",
+            "Ctrl+V",
+            Cmd::Paste,
+        );
+    }
+    ui.separator();
+    if in_search {
+        mi(
+            &mut out,
+            ui,
+            true,
+            "Open File Location",
+            "",
+            Cmd::OpenLocation,
+        );
+        ui.separator();
+    }
+    if edit {
+        mi(&mut out, ui, single, "Rename", "F2", Cmd::Rename);
+        mi(&mut out, ui, true, "Delete", "Shift+Del", Cmd::Delete);
+        mi(
+            &mut out,
+            ui,
+            true,
+            "Defragment Archive...",
+            "",
+            Cmd::Defragment,
+        );
+        ui.separator();
+    }
+    mi(&mut out, ui, true, "Select All", "Ctrl+A", Cmd::SelectAll);
+
+    // extras of this port
+    ui.separator();
+    if !is_file {
+        mi(&mut out, ui, single, "Open", "", leg(MenuAction::Open));
+    }
+    if is_file {
+        mi(
+            &mut out,
+            ui,
+            single,
+            "View as text",
+            "",
+            leg(MenuAction::ViewText),
+        );
+        if ft.xml {
+            mi(
+                &mut out,
+                ui,
+                single,
+                "View XML",
+                "",
+                leg(MenuAction::ViewXml),
+            );
+        }
+        if super::actions::textures_ext(&ext) {
+            mi(
+                &mut out,
+                ui,
+                single,
+                "Export textures as DDS...",
+                "",
+                leg(MenuAction::ExportDds),
+            );
+            mi(
+                &mut out,
+                ui,
+                single,
+                "Export textures as PNG...",
+                "",
+                leg(MenuAction::ExportPng),
+            );
+        }
+        if super::actions::model_ext(&ext) {
+            mi(
+                &mut out,
+                ui,
+                single,
+                "Export model (OBJ)...",
+                "",
+                leg(MenuAction::ExportObj),
+            );
+        }
+        if matches!(ext.as_str(), "ytd" | "ydr" | "ydd" | "yft") {
+            mi(
+                &mut out,
+                ui,
+                true,
+                "Convert to Gen9...",
+                "",
+                leg(MenuAction::ConvertGen9),
+            );
+        }
+    }
+    mi(
+        &mut out,
+        ui,
+        true,
+        "Copy name hash",
+        "",
+        leg(MenuAction::CopyHash),
+    );
+    if !in_search && single && matches!(first.target, Target::File(_) | Target::Dir(_)) {
+        mi(
+            &mut out,
+            ui,
+            true,
+            "Go to folder",
+            "",
+            leg(MenuAction::GoToFolder),
+        );
+    }
     if st.edit_mode && !in_search {
-        if ui.button("Import FBX...").clicked() {
-            out = Some(Cmd::ImportFbx);
-            ui.close();
-        }
-        if ui.button("Import XML...").clicked() {
-            out = Some(Cmd::ImportXml);
-            ui.close();
-        }
-        if ui.button("Import Raw...").clicked() {
-            out = Some(Cmd::ImportRaw);
-            ui.close();
-        }
-        if ui
-            .add_enabled(single && any_file, egui::Button::new("Replace..."))
-            .clicked()
-        {
-            out = Some(Cmd::Replace);
-            ui.close();
-        }
-    }
-    ui.separator();
-    if ui
-        .add_enabled(any_file, egui::Button::new("Copy"))
-        .clicked()
-    {
-        out = Some(Cmd::Copy);
-        ui.close();
-    }
-    if ui.button("Copy Path").clicked() {
-        out = Some(Cmd::CopyPath);
-        ui.close();
-    }
-    if ui.button("Copy File List").clicked() {
-        out = Some(Cmd::CopyFileList);
-        ui.close();
-    }
-    if st.edit_mode
-        && ui
-            .add_enabled(!st.clipboard.is_empty(), egui::Button::new("Paste"))
-            .clicked()
-    {
-        out = Some(Cmd::Paste);
-        ui.close();
-    }
-    ui.separator();
-    if ui.button("Open File Location").clicked() {
-        out = Some(Cmd::OpenLocation);
-        ui.close();
-    }
-    if st.edit_mode && !in_search {
-        if ui
-            .add_enabled(single, egui::Button::new("Rename"))
-            .clicked()
-        {
-            out = Some(Cmd::Rename);
-            ui.close();
-        }
-        if ui.button("Delete").clicked() {
-            out = Some(Cmd::Delete);
-            ui.close();
-        }
-        if ui.button("Defragment Archive...").clicked() {
-            out = Some(Cmd::Defragment);
-            ui.close();
-        }
-    }
-    ui.separator();
-    if ui.button("Select All").clicked() {
-        out = Some(Cmd::SelectAll);
-        ui.close();
+        mi(
+            &mut out,
+            ui,
+            single && is_file,
+            "Replace...",
+            "",
+            Cmd::Replace,
+        );
     }
     out
 }
 
 impl Explorer {
+    /// Is the explorer in edit mode?
+    pub fn edit_mode(&self) -> bool {
+        self.edit.edit_mode
+    }
+
     /// First frame: load the saved options.
     pub(super) fn edit_init(&mut self, ctx: &egui::Context) {
         if self.edit.started {
@@ -426,6 +572,47 @@ impl Explorer {
         self.edit.job = Some((job, inner));
     }
 
+    /// Save new contents of an archive entry from a viewer (`YtdForm.SaveYTD` into an RPF):
+    /// edit mode only, with CodeWalker's warning for files outside the mods folder.
+    pub fn save_entry(
+        &mut self,
+        ctx: &egui::Context,
+        entry: &EntryRef,
+        data: Vec<u8>,
+        toasts: &mut Toasts,
+    ) {
+        if !self.edit.edit_mode {
+            toasts.error("Enable Edit mode in the explorer to save into an archive");
+            return;
+        }
+        if self.edit.job.is_some() || self.edit.dialog.is_some() {
+            toasts.error("Another archive operation is still running");
+            return;
+        }
+        let path = entry.path().replace('/', "\\");
+        let Some(t) = self.tgt_for(&edit::parent_of(&path), &entry.file) else {
+            toasts.error(format!(
+                "Unable to save {}: its archive was not found",
+                entry.name()
+            ));
+            return;
+        };
+        let inner = edit::split_top(&path).map(|(_, i)| i).unwrap_or_default();
+        let op = Op::ReplaceData { inner, data };
+        self.edit.keep_location = true;
+        if !t.target.top_rel.starts_with("mods\\") && self.in_game_folder(&t) {
+            self.edit.dialog = Some((
+                Dialog::confirm(
+                    "WARNING: Are you sure about this?",
+                    "This file is NOT located in the mods folder - Are you SURE you want to save this file?\nWARNING: This could cause permanent damage to your game!!!",
+                ),
+                Ask::Save(t, op),
+            ));
+            return;
+        }
+        self.start_op(ctx, t, op);
+    }
+
     /// Start an operation (asks about encryption first, like `EnsureRpfValidEncryption`).
     pub(super) fn start_op(&mut self, ctx: &egui::Context, t: Tgt, op: Op) {
         if !self.edit.cfg.keep_encryption && !edit::is_valid_encryption(&t.top, &t.target.inner) {
@@ -470,7 +657,9 @@ impl Explorer {
     fn answer(&mut self, ctx: &egui::Context, ask: Ask, ans: Answer, toasts: &mut Toasts) {
         match (ask, ans) {
             (Ask::ReplaceMods(t), Answer::No) => self.run_copy_mods(ctx, t, false),
+            (Ask::Save(..), Answer::No) => self.edit.keep_location = false,
             (_, Answer::No) => {}
+            (Ask::Save(t, op), Answer::Yes(_)) => self.start_op(ctx, t, op),
             (Ask::EnterEditMode, Answer::Yes(_)) => self.edit.edit_mode = true,
             (Ask::Info, _) => {}
             (Ask::ReplaceMods(t), Answer::Yes(_)) => self.run_copy_mods(ctx, t, true),
@@ -519,11 +708,26 @@ impl Explorer {
         {
             let inner = inner.clone();
             self.edit.job = None;
+            let keep = std::mem::take(&mut self.edit.keep_location);
             match r {
                 Ok((msg, top)) => {
                     toasts.info(msg);
-                    let loc = edit::find_dir_in(&top, &inner)
-                        .or_else(|| edit::find_dir_in(&top, ""))
+                    // a save from a viewer: stay in the folder that is shown
+                    let inner = if keep {
+                        match &self.location {
+                            Location::Dir(e) => match edit::split_top(e.path()) {
+                                Some((t, i)) if t.eq_ignore_ascii_case(&top.path) => Some(i),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        Some(inner)
+                    };
+                    let loc = inner
+                        .and_then(|inner| {
+                            edit::find_dir_in(&top, &inner).or_else(|| edit::find_dir_in(&top, ""))
+                        })
                         .map(Location::Dir);
                     if let Some(l) = loc {
                         self.location = l;
@@ -1034,61 +1238,79 @@ impl Explorer {
                 }
             });
             ui.menu_button("Edit", |ui| {
-                let mut b = |ui: &mut egui::Ui, en: bool, label: &str, c: Cmd| {
-                    if ui.add_enabled(en, egui::Button::new(label)).clicked() {
-                        cmd = Some(c);
-                        ui.close();
-                    }
+                let mut b = |ui: &mut egui::Ui, en: bool, label: &str, keys: &str, c: Cmd| {
+                    mi(&mut cmd, ui, en, label, keys, c);
                 };
-                b(ui, isfile, "View...", Cmd::Legacy(MenuAction::View));
-                b(ui, isfile, "View Hex...", Cmd::Legacy(MenuAction::ViewHex));
+                b(
+                    ui,
+                    isfile,
+                    "View...",
+                    "Ctrl+P",
+                    Cmd::Legacy(MenuAction::View),
+                );
+                b(
+                    ui,
+                    isfile,
+                    "View Hex...",
+                    "Ctrl+H",
+                    Cmd::Legacy(MenuAction::ViewHex),
+                );
                 ui.separator();
                 b(
                     ui,
                     isfile,
                     "Export XML...",
+                    "Ctrl+S",
                     Cmd::Legacy(MenuAction::ExportXml),
                 );
                 b(
                     ui,
                     isitem,
                     "Extract Raw...",
+                    "Ctrl+E",
                     Cmd::Legacy(MenuAction::ExtractRaw),
                 );
                 b(
                     ui,
-                    isitem,
+                    !self.items.is_empty(),
                     "Extract All...",
-                    Cmd::Legacy(MenuAction::ExtractRaw),
+                    "Ctrl+Shift+E",
+                    Cmd::Legacy(MenuAction::ExtractAll),
                 );
                 if canimport {
                     ui.separator();
-                    b(ui, true, "Import FBX...", Cmd::ImportFbx);
-                    b(ui, true, "Import XML...", Cmd::ImportXml);
-                    b(ui, true, "Import Raw...", Cmd::ImportRaw);
+                    b(ui, true, "Import FBX...", "", Cmd::ImportFbx);
+                    b(ui, true, "Import XML...", "Shift+Ins", Cmd::ImportXml);
+                    b(ui, true, "Import Raw...", "Ins", Cmd::ImportRaw);
                 }
                 ui.separator();
-                b(ui, isfile, "Copy", Cmd::Copy);
-                b(ui, isitem, "Copy Path", Cmd::CopyPath);
-                b(ui, isitem, "Copy File List", Cmd::CopyFileList);
+                b(ui, isfile, "Copy", "Ctrl+C", Cmd::Copy);
+                b(ui, isitem, "Copy Path", "Ctrl+Shift+C", Cmd::CopyPath);
+                b(ui, isitem, "Copy File List", "", Cmd::CopyFileList);
                 if em {
-                    b(ui, !self.edit.clipboard.is_empty(), "Paste", Cmd::Paste);
+                    b(
+                        ui,
+                        !self.edit.clipboard.is_empty(),
+                        "Paste",
+                        "Ctrl+V",
+                        Cmd::Paste,
+                    );
                 }
                 if canedit {
                     ui.separator();
-                    b(ui, sel.len() == 1, "Rename...", Cmd::Rename);
-                    b(ui, true, "Delete", Cmd::Delete);
-                    b(ui, sel.len() == 1 && isfile, "Replace...", Cmd::Replace);
+                    b(ui, sel.len() == 1, "Rename", "F2", Cmd::Rename);
+                    b(ui, true, "Delete", "Shift+Del", Cmd::Delete);
+                    b(ui, sel.len() == 1 && isfile, "Replace...", "", Cmd::Replace);
                 }
                 ui.separator();
-                b(ui, true, "Select All", Cmd::SelectAll);
+                b(ui, true, "Select All", "Ctrl+A", Cmd::SelectAll);
                 ui.separator();
                 let label = if em {
                     "Exit Edit mode"
                 } else {
                     "Enter Edit mode"
                 };
-                b(ui, true, label, Cmd::ToggleEdit);
+                b(ui, true, label, "", Cmd::ToggleEdit);
             });
             ui.menu_button("View", |ui| {
                 for (k, l) in [

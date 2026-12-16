@@ -132,6 +132,50 @@ pub fn ytd_named(mgr: &RpfManager, name: &str) -> Option<(u32, Arc<TextureDictio
     Some((joaat_lower(e.path()), load_ytd(&e)?))
 }
 
+/// Texture dictionary parents, child -> parent in lower case (`GameFileCache.InitGtxds`): the
+/// `CMapParentTxds` of every `gtxd.ymt` / `gtxd.meta` and the `txdRelationships` of every
+/// `vehicles.meta`. Read once.
+pub fn txd_parents(mgr: &RpfManager) -> &'static std::collections::HashMap<String, String> {
+    static PARENTS: std::sync::OnceLock<std::collections::HashMap<String, String>> =
+        std::sync::OnceLock::new();
+    PARENTS.get_or_init(|| {
+        let mut out = std::collections::HashMap::new();
+        for n in ["gtxd.ymt", "gtxd.meta"] {
+            for e in entries_named(mgr, n) {
+                let Ok(data) = e.extract_file() else { continue };
+                if let Ok(g) = cw_formats::gtxd::GtxdFile::from_bytes(&data) {
+                    for (c, p) in &g.txd_relationships {
+                        out.insert(c.to_ascii_lowercase(), p.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        for e in entries_named(mgr, "vehicles.meta") {
+            if let Ok(f) = entry_xml(&e).and_then(|x| {
+                cw_formats::vehicles::VehiclesFile::from_xml(&x).map_err(|e| e.to_string())
+            }) {
+                for (c, p) in f.txd_relationships {
+                    out.insert(c.to_ascii_lowercase(), p.to_ascii_lowercase());
+                }
+            }
+        }
+        out
+    })
+}
+
+/// `name` and its texture dictionary parents (`TryGetParentYtdHash`), nearest first.
+pub fn txd_chain(mgr: &RpfManager, name: &str) -> Vec<String> {
+    let parents = txd_parents(mgr);
+    let mut chain = vec![name.to_ascii_lowercase()];
+    while chain.len() < 16 {
+        match parents.get(chain.last().unwrap()) {
+            Some(p) if !chain.contains(p) => chain.push(p.clone()),
+            _ => break,
+        }
+    }
+    chain
+}
+
 /// Parse a model entry (`ydr`, `ydd`, `yft`, `ybn`).
 pub fn load_model(e: &EntryRef) -> Result<ModelFile, String> {
     let ext = e

@@ -136,6 +136,20 @@ impl FrameProfile {
 /// The numbers the window shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StatsInfo {
+    /// Camera position.
+    pub cam: [f32; 3],
+    /// Entities visible after culling.
+    pub visible: usize,
+    /// Instances drawn.
+    pub drawn: usize,
+    /// Models being converted.
+    pub converting: usize,
+    /// Converted models waiting for upload.
+    pub queued_upload: usize,
+    /// CPU time of the last world view update.
+    pub frame_ms: f32,
+    /// Frames per second.
+    pub fps: f32,
     /// Game file cache: requests waiting or in flight.
     pub cache_queue: usize,
     /// Game file cache: parsed files held.
@@ -202,31 +216,16 @@ impl StatsWindow {
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
                         ui.group(|ui| {
-                            ui.strong("GameFileCache");
-                            egui::Grid::new("stats_gfc").num_columns(2).show(ui, |ui| {
-                                ui.label("Queue length");
-                                ui.label(s.cache_queue.to_string());
-                                ui.end_row();
-                                ui.label("Item count");
-                                ui.label(s.cache_items.to_string());
-                                ui.end_row();
-                                ui.label("Memory usage");
-                                ui.label(format!(
-                                    "{} of {}",
-                                    format_bytes(s.cache_bytes),
-                                    format_bytes(s.cache_budget)
-                                ));
-                                ui.end_row();
-                            });
-                        });
-                        ui.group(|ui| {
                             ui.strong("RenderableCache");
                             egui::Grid::new("stats_rc").num_columns(2).show(ui, |ui| {
-                                ui.label("Queue length");
+                                ui.label("Queue length:");
                                 ui.label(s.render_queue.to_string());
                                 ui.end_row();
-                                ui.label("Item count");
+                                ui.label("Item count:");
                                 ui.label(s.render_items.to_string());
+                                ui.end_row();
+                                ui.label("VRAM usage:");
+                                ui.label(format_bytes(s.gpu.total() as usize));
                                 ui.end_row();
                                 ui.label("Textures");
                                 ui.label(s.textures.to_string());
@@ -246,9 +245,6 @@ impl StatsWindow {
                                     format_bytes(s.gpu.idle_texture_bytes as usize)
                                 ));
                                 ui.end_row();
-                                ui.label("Graphics memory use");
-                                ui.label(format_bytes(s.gpu.total() as usize));
-                                ui.end_row();
                                 ui.label("Unloaded");
                                 ui.label(format!(
                                     "{} models ({}), {} textures ({})",
@@ -266,6 +262,53 @@ impl StatsWindow {
                                     );
                                     ui.end_row();
                                 }
+                            });
+                        });
+                        ui.group(|ui| {
+                            ui.strong("GameFileCache");
+                            egui::Grid::new("stats_gfc").num_columns(2).show(ui, |ui| {
+                                ui.label("Queue length:");
+                                ui.label(s.cache_queue.to_string());
+                                ui.end_row();
+                                ui.label("Item count:");
+                                ui.label(s.cache_items.to_string());
+                                ui.end_row();
+                                ui.label("Memory usage:");
+                                ui.label(format!(
+                                    "{} of {}",
+                                    format_bytes(s.cache_bytes),
+                                    format_bytes(s.cache_budget)
+                                ));
+                                ui.end_row();
+                            });
+                        });
+                        ui.group(|ui| {
+                            ui.strong("World view");
+                            egui::Grid::new("stats_wv").num_columns(2).show(ui, |ui| {
+                                ui.label("Camera:");
+                                ui.label(format!(
+                                    "{:.1}, {:.1}, {:.1}",
+                                    s.cam[0], s.cam[1], s.cam[2]
+                                ));
+                                ui.end_row();
+                                ui.label("Entities visible:");
+                                ui.label(s.visible.to_string());
+                                ui.end_row();
+                                ui.label("Instances drawn:");
+                                ui.label(s.drawn.to_string());
+                                ui.end_row();
+                                ui.label("Converting:");
+                                ui.label(s.converting.to_string());
+                                ui.end_row();
+                                ui.label("Queued for upload:");
+                                ui.label(s.queued_upload.to_string());
+                                ui.end_row();
+                                ui.label("Fps:");
+                                ui.label(format!("{:.0}", s.fps));
+                                ui.end_row();
+                                ui.label("Update time:");
+                                ui.label(format!("{:.1} ms", s.frame_ms));
+                                ui.end_row();
                             });
                         });
                         profile_ui(ui, prof);

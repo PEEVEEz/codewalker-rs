@@ -1,6 +1,7 @@
 //! File type detection (names, descriptions and default viewers as in CodeWalker's
 //! `ExploreForm.InitFileTypes`), and loading a file from the archives or from disk.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -61,10 +62,10 @@ pub enum ViewMode {
 }
 
 /// A recognised file type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileType {
     /// Description shown in the type column.
-    pub description: &'static str,
+    pub description: Cow<'static, str>,
     /// Icon glyph.
     pub icon: &'static str,
     /// Default viewer.
@@ -75,7 +76,7 @@ pub struct FileType {
 
 const fn ft(description: &'static str, icon: &'static str, view: ViewMode, xml: bool) -> FileType {
     FileType {
-        description,
+        description: Cow::Borrowed(description),
         icon,
         view,
         xml,
@@ -137,9 +138,9 @@ pub fn file_type(name: &str) -> FileType {
         "yvr" => ft("Vehicle Record", "📄", Yvr, true),
         "ywr" => ft("Waypoint Record", "📄", Ywr, true),
         "fxc" => ft("Compiled Shaders", "📄", Fxc, true),
-        "yed" => ft("Expression Dictionary", "📄", Hex, true),
+        "yed" => ft("Expression Dictionary", "📄", Xml, true),
         "yld" => ft("Cloth Dictionary", "📄", Yld, true),
-        "yfd" => ft("Frame Filter Dictionary", "📄", Hex, true),
+        "yfd" => ft("Frame Filter Dictionary", "📄", Xml, true),
         "asi" => ft("ASI Plugin", "⚙", Hex, false),
         "dll" => ft("Dynamic Link Library", "⚙", Hex, false),
         "exe" => ft("Executable", "⚙", Hex, false),
@@ -166,8 +167,13 @@ pub fn file_type(name: &str) -> FileType {
         "awc" => ft("Audio Wave Container", "🔊", Awc, true),
         "rel" => ft("Audio Data (REL)", "🔊", Rel, true),
         "nametable" => ft("Name Table", "📝", Text, false),
-        "ypdb" => ft("Pose Matcher Database", "📄", Hex, true),
-        _ => ft("File", "📄", Hex, false),
+        "ypdb" => ft("Pose Matcher Database", "📄", Xml, true),
+        ext => FileType {
+            description: Cow::Owned(format!("{} File", ext.to_ascii_uppercase())),
+            icon: "📄",
+            view: Hex,
+            xml: false,
+        },
     }
 }
 
@@ -315,6 +321,41 @@ impl LoadedFile {
 }
 
 /// Format a byte size like Explorer ("12.3 KB").
+/// `TextUtil.GetBytesReadable`: "0 bytes", "4.2 KB", "12.34MB" (the space only below 10 units).
+pub fn bytes_readable(i: i64) -> String {
+    let a = i.unsigned_abs();
+    let (suffix, shifted) = if a >= 0x1000000000000000 {
+        ("EB", i >> 50)
+    } else if a >= 0x4000000000000 {
+        ("PB", i >> 40)
+    } else if a >= 0x10000000000 {
+        ("TB", i >> 30)
+    } else if a >= 0x40000000 {
+        ("GB", i >> 20)
+    } else if a >= 0x100000 {
+        ("MB", i >> 10)
+    } else if a >= 0x400 {
+        ("KB", i)
+    } else {
+        return format!("{i} bytes");
+    };
+    let readable = shifted as f64 / 1024.0;
+    let (decimals, space) = if readable > 1000.0 {
+        (0, "")
+    } else if readable > 100.0 {
+        (1, "")
+    } else if readable > 10.0 {
+        (2, "")
+    } else {
+        (3, " ")
+    };
+    let mut s = format!("{readable:.decimals$}");
+    if s.contains('.') {
+        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    format!("{s}{space}{suffix}")
+}
+
 pub fn format_size(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if n < 1024 {
@@ -348,6 +389,10 @@ mod tests {
         assert_eq!(file_type("other.dat").view, ViewMode::Hex);
         assert_eq!(file_type("x64a.rpf").description, "Rage Package File");
         assert_eq!(file_type("noext").description, "File");
+        assert_eq!(file_type("a.foo").description, "FOO File");
+        assert_eq!(bytes_readable(500), "500 bytes");
+        assert_eq!(bytes_readable(1536), "1.5 KB");
+        assert_eq!(bytes_readable(1048576 * 50), "50MB");
         assert!(file_type("a.ymap").xml);
         assert!(!file_type("a.txt").xml);
         assert_eq!(file_type("american.gxt2").view, ViewMode::Gxt2);

@@ -309,6 +309,10 @@ pub struct ControlSettings {
     pub xinput_move_speed: f32,
     /// CodeWalker `SavePosition` ("Save position on exit", default true).
     pub save_position: bool,
+    /// CodeWalker `SaveTimeOfDay` ("Save time of day on exit", default true).
+    pub save_time_of_day: bool,
+    /// Game hour saved with the settings when `save_time_of_day` is on.
+    pub saved_hour: Option<f32>,
     /// CodeWalker "Camera mode" ("Perspective", "Orthographic", "2D Map").
     pub camera_mode: String,
     /// CodeWalker "Near Clip" (default 0.01).
@@ -336,6 +340,8 @@ impl Default for ControlSettings {
             xinput_zoom_speed: 2.0,
             xinput_move_speed: 15.0,
             save_position: true,
+            save_time_of_day: true,
+            saved_hour: None,
             camera_mode: "Perspective".into(),
             near_clip: 0.01,
             far_clip: 100_000.0,

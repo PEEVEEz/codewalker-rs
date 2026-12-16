@@ -1,4 +1,4 @@
-//! "Selection Info" window (port of `CodeWalker/World/WorldInfoForm.cs`, opened from the Tools
+//! "Info" window (port of `CodeWalker/World/WorldInfoForm.cs`, opened from the Tools
 //! menu): selection mode, mouse select, the name of the selection and the property tabs of the
 //! selected item, in a window of its own.
 
@@ -20,7 +20,7 @@ impl WorldInfoWindow {
             return;
         }
         let mut open = self.open;
-        egui::Window::new("Selection Info")
+        egui::Window::new("Info")
             .open(&mut open)
             .default_size([360.0, 420.0])
             .min_size([220.0, 160.0])
@@ -28,7 +28,7 @@ impl WorldInfoWindow {
             .constrain(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Selection mode:");
+                    ui.label("Mode:");
                     egui::ComboBox::from_id_salt("info_mode")
                         .selected_text(sel.mode.name())
                         .show_ui(ui, |ui| {
@@ -36,7 +36,9 @@ impl WorldInfoWindow {
                                 ui.selectable_value(&mut sel.mode, m, m.name());
                             }
                         });
-                    ui.checkbox(mouse_select, "Mouse select");
+                });
+                egui::Panel::bottom("info_bottom").show(ui, |ui| {
+                    ui.checkbox(mouse_select, "Mouse select (right click)");
                 });
                 let n = sel.selection().items.len();
                 let name = match n {
@@ -44,11 +46,14 @@ impl WorldInfoWindow {
                     1 => sel.selection().items[0].name.clone(),
                     n => format!("{} items: {}", n, sel.selection().items[0].name),
                 };
-                ui.add(
-                    egui::TextEdit::singleline(&mut name.as_str())
-                        .interactive(false)
-                        .desired_width(f32::INFINITY),
-                );
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut name.as_str())
+                            .interactive(false)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
                 ui.separator();
                 let Some(item) = sel.selection().primary().cloned() else {
                     ui.label("Click an object in the world to select it.");

@@ -19,7 +19,7 @@ use cw_rpf::{EntryRef, RpfFile, RpfManager};
 use egui_extras::{Column, TableBuilder};
 use rayon::prelude::*;
 
-use crate::filetype::{FileSource, ViewMode, file_type, format_size};
+use crate::filetype::{FileSource, ViewMode, bytes_readable, file_type};
 use crate::game::Pending;
 use crate::toasts::Toasts;
 use crate::viewers::AppAction;
@@ -79,7 +79,7 @@ pub struct ListItem {
     /// Name.
     pub name: String,
     /// Type description.
-    pub type_name: &'static str,
+    pub type_name: std::borrow::Cow<'static, str>,
     /// Icon glyph.
     pub icon: &'static str,
     /// Size in bytes (0 for folders).
@@ -116,6 +116,7 @@ enum SortCol {
     Type,
     Size,
     Attributes,
+    Path,
 }
 
 /// Disk folders of the game installation that contain archives.
@@ -219,7 +220,7 @@ fn entry_item(e: EntryRef) -> ListItem {
     if ent.is_directory() {
         return ListItem {
             name: ent.name.clone(),
-            type_name: "Directory",
+            type_name: "Directory".into(),
             icon: "📁",
             size: 0,
             attributes: String::new(),
@@ -250,7 +251,7 @@ fn entry_item(e: EntryRef) -> ListItem {
     }
     ListItem {
         name: ent.name.clone(),
-        type_name: ft.description,
+        type_name: ft.description.clone(),
         icon: ft.icon,
         size: ent
             .uncompressed_size()
@@ -264,7 +265,7 @@ fn entry_item(e: EntryRef) -> ListItem {
 fn rpf_item(rf: &Arc<RpfFile>) -> ListItem {
     ListItem {
         name: rf.name.clone(),
-        type_name: "Rage Package File",
+        type_name: "Rage Package File".into(),
         icon: "📦",
         size: rf.file_size,
         attributes: format!("{:?} encryption", rf.encryption),
@@ -302,7 +303,7 @@ impl Explorer {
                     for s in subs {
                         v.push(ListItem {
                             name: s.rsplit('\\').next().unwrap_or(s).to_string(),
-                            type_name: "Folder",
+                            type_name: "Folder".into(),
                             icon: "📁",
                             size: 0,
                             attributes: String::new(),
@@ -340,9 +341,10 @@ impl Explorer {
             }
             let o = match col {
                 SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortCol::Type => a.type_name.cmp(b.type_name).then(a.name.cmp(&b.name)),
+                SortCol::Type => a.type_name.cmp(&b.type_name).then(a.name.cmp(&b.name)),
                 SortCol::Size => a.size.cmp(&b.size),
                 SortCol::Attributes => a.attributes.cmp(&b.attributes),
+                SortCol::Path => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
             };
             if asc { o } else { o.reverse() }
         });
@@ -452,6 +454,27 @@ impl Explorer {
             return;
         }
         toasts.error(format!("path not found: {t}"));
+    }
+
+    /// "N items shown, M selected, size" (`ExploreForm.UpdateSelectionUI`).
+    fn status_text(&self) -> String {
+        let n = self.items.len();
+        let mut s = format!("{n} item{} shown", if n != 1 { "s" } else { "" });
+        let sc = self.selected.len();
+        if sc != 0 {
+            let bc: u64 = self
+                .selected
+                .iter()
+                .filter_map(|&i| self.items.get(i))
+                .filter(|it| matches!(it.target, Target::File(_) | Target::Rpf(_)))
+                .map(|it| it.size)
+                .sum();
+            s.push_str(&format!(", {sc} selected"));
+            if bc > 0 {
+                s.push_str(&format!(", {}", bytes_readable(bc as i64)));
+            }
+        }
+        s
     }
 
     fn start_search(&mut self, ctx: &egui::Context) {
@@ -623,6 +646,9 @@ impl Explorer {
                         .desired_width(path_w)
                         .hint_text("path inside the game, e.g. x64a.rpf\\levels\\gta5"),
                 );
+                if r.gained_focus() {
+                    select_all_text(ui.ctx(), r.id, &self.path_text);
+                }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let t = self.path_text.clone();
                     self.go_to_path(&t, actions, toasts);
@@ -645,6 +671,9 @@ impl Explorer {
                         .desired_width(search_w)
                         .hint_text("🔍 search all files"),
                 );
+                if r.gained_focus() {
+                    select_all_text(ui.ctx(), r.id, &self.search_text);
+                }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if r.changed() && self.edit.filter {
                     self.refresh();
@@ -657,14 +686,15 @@ impl Explorer {
                     self.edit.filter = !self.edit.filter;
                     self.refresh();
                 }
-                if !self.edit.filter
-                    && (ui
+                // Enter always runs the global search, also with Filter selected.
+                if (!self.edit.filter
+                    && ui
                         .add_enabled(
                             self.manager.is_some() && self.search_job.is_none(),
                             egui::Button::new("Global Search"),
                         )
-                        .clicked()
-                        || (enter && self.search_job.is_none()))
+                        .clicked())
+                    || (enter && self.search_job.is_none())
                 {
                     self.start_search(&ctx);
                 }
@@ -694,11 +724,7 @@ impl Explorer {
         egui::Panel::bottom("explorer_status").show(ui, |ui| {
             crate::viewers::toolbar_scroll(ui, "explorer_status_scroll", |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "{} items, {} selected",
-                        self.items.len(),
-                        self.selected.len()
-                    ));
+                    ui.label(self.status_text());
                     if self.edit.edit_mode {
                         ui.colored_label(egui::Color32::LIGHT_RED, "EDIT MODE");
                         ui.separator();
@@ -775,6 +801,7 @@ impl Explorer {
         let sort = self.sort;
         let scroll_top = std::mem::take(&mut self.scroll_to_top);
         let mut drag_out = false;
+        let in_search = matches!(self.location, Location::Search(_));
         if self.edit.cfg.view != config::ViewKind::Details {
             let mut ev = icons::IconEvents::default();
             icons::icons_ui(
@@ -790,13 +817,9 @@ impl Explorer {
                         vec![i]
                     };
                     let mut out = (None, None);
-                    if let Some(a) = actions::context_menu(ui, &self.items, &sel) {
-                        out.0 = Some((a, sel.clone()));
-                        ui.close();
-                    }
                     let in_search = matches!(self.location, Location::Search(_));
                     if let Some(c) =
-                        editui::context_extra(ui, &self.edit, &self.items, &sel, in_search)
+                        editui::context_menu(ui, &self.edit, &self.items, &sel, in_search)
                     {
                         out.1 = Some((c, sel));
                     }
@@ -818,24 +841,32 @@ impl Explorer {
                 .striped(true)
                 .sense(egui::Sense::click_and_drag())
                 .column(
-                    Column::initial(320.0)
-                        .at_least(120.0)
+                    Column::initial(219.0)
+                        .at_least(60.0)
                         .resizable(true)
                         .clip(true),
                 )
-                .column(Column::initial(160.0).resizable(true).clip(true))
-                .column(Column::initial(90.0).resizable(true))
-                .column(Column::remainder().clip(true));
+                .column(Column::initial(120.0).resizable(true).clip(true))
+                .column(Column::initial(70.0).resizable(true).clip(true))
+                .column(Column::initial(118.0).resizable(true).clip(true));
+            if in_search {
+                tb = tb.column(Column::initial(225.0).resizable(true).clip(true));
+            }
+            tb = tb.column(Column::remainder().clip(true));
             if scroll_top {
                 tb = tb.vertical_scroll_offset(0.0);
             }
+            let mut cols = vec![
+                (SortCol::Name, "Name"),
+                (SortCol::Type, "Type"),
+                (SortCol::Size, "Size"),
+                (SortCol::Attributes, "Attributes"),
+            ];
+            if in_search {
+                cols.push((SortCol::Path, "Path"));
+            }
             tb.header(22.0, |mut h| {
-                for (col, label) in [
-                    (SortCol::Name, "Name"),
-                    (SortCol::Type, "Type"),
-                    (SortCol::Size, "Size"),
-                    (SortCol::Attributes, "Attributes"),
-                ] {
+                for (col, label) in cols {
                     h.col(|ui| {
                         let arrow = if sort.0 == col {
                             if sort.1 { " ⏶" } else { " ⏷" }
@@ -870,21 +901,31 @@ impl Explorer {
                         .on_hover_text(&it.path);
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(it.type_name).selectable(false));
+                        ui.add(egui::Label::new(it.type_name.as_ref()).selectable(false));
                     });
                     row.col(|ui| {
                         if it.size > 0 {
-                            ui.add(egui::Label::new(format_size(it.size)).selectable(false));
+                            ui.add(
+                                egui::Label::new(bytes_readable(it.size as i64)).selectable(false),
+                            );
                         }
                     });
                     row.col(|ui| {
-                        let text = if matches!(self.location, Location::Search(_)) {
-                            it.path.clone()
-                        } else {
-                            it.attributes.clone()
-                        };
-                        ui.add(egui::Label::new(text).selectable(false).truncate());
+                        ui.add(
+                            egui::Label::new(it.attributes.as_str())
+                                .selectable(false)
+                                .truncate(),
+                        );
                     });
+                    if in_search {
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(it.path.as_str())
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                        });
+                    }
                     let resp = row.response();
                     if dragout::poll(&resp.ctx, &resp) {
                         drag_out = true;
@@ -902,13 +943,9 @@ impl Explorer {
                         } else {
                             vec![i]
                         };
-                        if let Some(a) = actions::context_menu(ui, &self.items, &sel) {
-                            menu_action = Some((a, sel.clone()));
-                            ui.close();
-                        }
                         let in_search = matches!(self.location, Location::Search(_));
                         if let Some(c) =
-                            editui::context_extra(ui, &self.edit, &self.items, &sel, in_search)
+                            editui::context_menu(ui, &self.edit, &self.items, &sel, in_search)
                         {
                             edit_cmd = Some((c, sel));
                         }
@@ -981,10 +1018,14 @@ impl Explorer {
         actions: &mut Vec<AppAction>,
         toasts: &mut Toasts,
     ) {
-        let items: Vec<ListItem> = sel
-            .iter()
-            .filter_map(|&i| self.items.get(i).cloned())
-            .collect();
+        let items: Vec<ListItem> = if a == actions::MenuAction::ExtractAll {
+            // every file of the current folder, whatever is selected
+            self.items.clone()
+        } else {
+            sel.iter()
+                .filter_map(|&i| self.items.get(i).cloned())
+                .collect()
+        };
         match a {
             actions::MenuAction::Open => {
                 if let Some(&i) = sel.first() {
@@ -1005,6 +1046,18 @@ impl Explorer {
                 }
             }
         }
+    }
+}
+
+/// Select the whole text of a text box that just got focus.
+fn select_all_text(ctx: &egui::Context, id: egui::Id, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    if let Some(mut st) = egui::TextEdit::load_state(ctx, id) {
+        st.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(text.chars().count()),
+        )));
+        st.store(ctx, id);
     }
 }
 

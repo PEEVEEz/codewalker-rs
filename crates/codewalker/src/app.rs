@@ -12,7 +12,7 @@ use crate::filetype::{FileSource, ViewMode};
 use crate::game::{Game, GameStatus, Pending};
 use crate::settings::{GameFolderInfo, Settings, detect_game_folders, validate_game_folder};
 use crate::toasts::Toasts;
-use crate::tools::{HashGen, KeyStatus, SettingsResult, SettingsWindow, game_status_text};
+use crate::tools::{HashGen, JenkInd, KeyStatus, SettingsResult, SettingsWindow, game_status_text};
 use crate::viewers::{AppAction, LoadingTab, OpenCtx, ViewCtx, Viewer, build_viewer, spinner};
 use crate::world::WorldView;
 
@@ -92,6 +92,7 @@ impl TabViewer for TabHost<'_> {
                     renderer: self.renderer.as_deref_mut(),
                     toasts: self.toasts,
                     actions: self.actions,
+                    edit_mode: self.explorer.edit_mode(),
                 };
                 v.ui(ui, &mut cx);
             }
@@ -195,6 +196,7 @@ pub struct CodeWalkerApp {
     world: WorldView,
     toasts: Toasts,
     hashgen: HashGen,
+    jenkind: JenkInd,
     tool_windows: crate::tools::ToolWindows,
     project: crate::project::ProjectWindow,
     keys: KeyStatus,
@@ -244,6 +246,7 @@ impl CodeWalkerApp {
             world: WorldView::default(),
             toasts,
             hashgen: HashGen::default(),
+            jenkind: JenkInd::default(),
             tool_windows: Default::default(),
             project: Default::default(),
             keys: KeyStatus::default(),
@@ -384,6 +387,10 @@ impl CodeWalkerApp {
                         }
                     }
                 }
+                AppAction::SaveEntry(entry, data) => {
+                    self.explorer
+                        .save_entry(ctx, &entry, data, &mut self.toasts);
+                }
                 AppAction::ShowWorldAt(p) => {
                     self.world.teleport(p);
                     self.show_world();
@@ -464,6 +471,10 @@ impl CodeWalkerApp {
                 }
                 if ui.button("Hash generator").clicked() {
                     self.hashgen.open = true;
+                    ui.close();
+                }
+                if ui.button("JenkInd...").clicked() {
+                    self.jenkind.open = true;
                     ui.close();
                 }
                 if ui.button("World search").clicked() {
@@ -795,6 +806,7 @@ impl eframe::App for CodeWalkerApp {
 
         // windows
         self.hashgen.show(&ctx);
+        self.jenkind.show(&ctx);
         self.tool_windows.show(&ctx, &self.game);
         // world toolbar / tools panel requests
         for c in std::mem::take(&mut self.world.panel.commands) {

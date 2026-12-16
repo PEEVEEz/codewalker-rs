@@ -58,7 +58,7 @@ pub fn bounds_panel(ui: &mut egui::Ui, cx: &mut PanelCtx<'_>, b: &mut Bounds) ->
         });
         row(ui, "Unk Flags:", |ui| c |= int_edit(ui, &mut b.unk_flags));
         row(ui, "Poly Flags:", |ui| c |= int_edit(ui, &mut b.poly_flags));
-        row(ui, "Colour:", |ui| {
+        row(ui, "Material Colour:", |ui| {
             c |= int_edit(ui, &mut b.material_color_index)
         });
     });

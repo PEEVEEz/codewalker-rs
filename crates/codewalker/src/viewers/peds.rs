@@ -18,7 +18,8 @@ use cw_core::joaat_lower;
 use cw_formats::peds::{
     COMPONENT_TYPE_NAMES, PROP_ANCHOR_NAMES, PedInitData, PedVariationInfo, PedsFile,
 };
-use cw_render::{Aabb, CameraMode, Renderer, Scene, Shading, Viewport3d, egui};
+use cw_formats::yld::{CharacterCloth, ClothDictionary};
+use cw_render::{Aabb, CameraMode, Renderer, Scene, Viewport3d, egui};
 use cw_resource::drawable::{Drawable, Skeleton};
 use cw_resource::expression::{Expression, ExpressionDictionary};
 use cw_resource::pose::SkeletonPose;
@@ -28,6 +29,7 @@ use glam::Mat4;
 
 use super::anim::{AnimPlayer, LoadedClips};
 use super::gamedata::{Part, best_entry, entries_named, entry_xml, frame, load_model, load_ytd};
+use super::viewenv::ViewEnv;
 use super::{OpenCtx, Pending, ViewCtx, Viewer};
 use crate::convert::{ConvertedDrawable, ModelFile, TextureCtx, TextureSet, convert_drawable};
 
@@ -102,6 +104,8 @@ pub struct PedAssets {
     pub ytd: Option<Arc<TextureDictionary>>,
     /// Per component drawable files, by name hash.
     pub drawable_files: HashMap<u32, EntryRef>,
+    /// Cloth files (`.yld`) of the ped's directory, by name hash (`PedClothDicts`).
+    pub cloth_files: HashMap<u32, EntryRef>,
     /// Per component texture files, by name hash.
     pub texture_files: HashMap<u32, EntryRef>,
     /// Prop drawable files (`<ped>_p/`), by name hash.
@@ -248,6 +252,7 @@ pub fn load_ped_assets(mgr: &RpfManager, init: &PedInitData) -> PedAssets {
         ydd: None,
         ytd: None,
         drawable_files: HashMap::new(),
+        cloth_files: HashMap::new(),
         texture_files: HashMap::new(),
         prop_drawable_files: HashMap::new(),
         prop_texture_files: HashMap::new(),
@@ -272,8 +277,14 @@ pub fn load_ped_assets(mgr: &RpfManager, init: &PedInitData) -> PedAssets {
                 a.drawable_files.insert(f.entry().short_name_hash, f);
             } else if n.ends_with(".ytd") {
                 a.texture_files.insert(f.entry().short_name_hash, f);
+            } else if n.ends_with(".yld") {
+                a.cloth_files.insert(f.entry().short_name_hash, f);
             }
         }
+    }
+    // `<ped>.yld` next to the ymt holds the cloths of the component drawables
+    if let Some(e) = best_entry(mgr, &format!("{lname}.yld")) {
+        a.cloth_files.insert(joaat_lower(&lname), e);
     }
     // props: <ped>_p.rpf / <ped>_p/
     for e in entries_named(mgr, &format!("{lname}_p.ymt"))
@@ -422,6 +433,115 @@ fn convert_with_override(
     conv
 }
 
+/// The character cloth of a component drawable (`Ped.SetComponentDrawable`): the entry named
+/// like the drawable in `<ped>.yld`, else the first cloth of the drawable's own `.yld`.
+fn component_cloth(assets: &PedAssets, name_hash: u32) -> Option<CharacterCloth> {
+    let read = |e: &EntryRef| {
+        let r = e.extract_resource().ok()?;
+        ClothDictionary::from_resource(&r).ok()
+    };
+    let ped = joaat_lower(&assets.name);
+    if let Some(c) = assets
+        .cloth_files
+        .get(&ped)
+        .and_then(read)
+        .and_then(|d| d.get(name_hash).cloned())
+    {
+        return Some(c);
+    }
+    read(assets.cloth_files.get(&name_hash)?)?
+        .cloths
+        .into_iter()
+        .next()
+}
+
+/// Place the cloth bound vertices of a drawable (CodeWalker's `BoneTransform` shader function):
+/// a vertex whose third blend index is 255 sits on the triangle of three cloth vertices (blend
+/// indices w, x, y) at the barycentric blend weights, pushed along the triangle normal by
+/// `(weight.w - 0.5) * 0.1`. The vertex then follows the bones of its first cloth vertex
+/// (`ClothInstance.Update`).
+pub(super) fn apply_cloth(
+    conv: &mut ConvertedDrawable,
+    cloth: &CharacterCloth,
+    skeleton: Option<&Skeleton>,
+) {
+    let Some(ctrl) = &cloth.controller else {
+        return;
+    };
+    let cv = &ctrl.vertices;
+    // controller bone -> skeleton bone index
+    let bones: Vec<Option<usize>> = ctrl
+        .bone_ids
+        .iter()
+        .map(|&t| skeleton.and_then(|s| s.bone_index_by_tag(t as u16)))
+        .collect();
+    for g in conv
+        .lods
+        .iter_mut()
+        .flatten()
+        .flat_map(|m| m.geometries.iter_mut())
+    {
+        let me = &mut g.mesh;
+        let n = me.positions.len();
+        if me.blend_indices.len() != n || me.blend_weights.len() != n {
+            continue;
+        }
+        let has_normals = me.normals.len() == n;
+        for i in 0..n {
+            let bi = me.blend_indices[i];
+            if bi[2] != 255 {
+                continue;
+            }
+            let w = me.blend_weights[i];
+            let (Some(c0), Some(c1), Some(c2)) = (
+                cv.get(bi[3] as usize),
+                cv.get(bi[0] as usize),
+                cv.get(bi[1] as usize),
+            ) else {
+                continue;
+            };
+            let (c0, c1, c2) = (c0.truncate(), c1.truncate(), c2.truncate());
+            let normal = (c0 - c1).cross(c2 - c1).normalize_or_zero();
+            me.positions[i] = c2 * w[0] + c1 * w[1] + c0 * w[2] - normal * ((w[3] - 0.5) * 0.1);
+            if has_normals {
+                me.normals[i] = normal;
+            }
+            // skin it like its first cloth vertex
+            let mut nw = [1.0, 0.0, 0.0, 0.0];
+            let mut ni = [0u8; 4];
+            if let Some((cw, ci)) = ctrl.bone_weights_inds.get(bi[0] as usize) {
+                let slot = |k: usize| -> Option<u8> {
+                    let b = (*bones.get(ci[k] as usize)?)?;
+                    let local = if me.bone_ids.is_empty() {
+                        b
+                    } else {
+                        me.bone_ids.iter().position(|&x| x as usize == b)?
+                    };
+                    u8::try_from(local).ok()
+                };
+                let cw = cw.to_array();
+                let mut tw = [0.0f32; 4];
+                let mut ti = [0u8; 4];
+                for k in 0..4 {
+                    if cw[k] > 0.0
+                        && let Some(b) = slot(k)
+                    {
+                        tw[k] = cw[k];
+                        ti[k] = b;
+                    }
+                }
+                let sum: f32 = tw.iter().sum();
+                if sum > 0.0 {
+                    nw = tw.map(|x| x / sum);
+                    ni = ti;
+                }
+            }
+            me.blend_weights[i] = nw;
+            me.blend_indices[i] = ni;
+        }
+    }
+}
+
 /// Load a component drawable with its texture (`Ped.SetComponentDrawable`).
 pub fn load_component(
     assets: &PedAssets,
@@ -453,6 +573,9 @@ pub fn load_component(
     );
     // geometries whose bone id table covers the ped skeleton index it directly
     conv.bind_skeleton(assets.bone_count);
+    if let Some(cloth) = component_cloth(assets, h) {
+        apply_cloth(&mut conv, &cloth, assets.skeleton.as_ref());
+    }
     Ok(Part::new(drawable_name, "component", conv, Mat4::IDENTITY))
 }
 
@@ -570,7 +693,33 @@ struct PedState {
     repose: bool,
 }
 
-/// The Peds window.
+/// The tabs of the tools panel (`PedsForm.ToolsTabControl`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Tab {
+    Ped,
+    Models,
+    Textures,
+    Details,
+    Options,
+}
+
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Ped, "Ped"),
+    (Tab::Models, "Models"),
+    (Tab::Textures, "Textures"),
+    (Tab::Details, "Details"),
+    (Tab::Options, "Options"),
+];
+
+/// `AddDrawableModelsTreeNodes` prefixes.
+const LOD_NAMES: [&str; 4] = [
+    "High Detail",
+    "Medium Detail",
+    "Low Detail",
+    "Very Low Detail",
+];
+
+/// The Peds window (`PedsForm`).
 pub struct PedsViewer {
     ocx: OpenCtx,
     catalog: Option<Arc<PedCatalog>>,
@@ -586,7 +735,10 @@ pub struct PedsViewer {
     viewport: Viewport3d,
     scene: Scene,
     framed: bool,
-    show_skeleton: bool,
+    venv: ViewEnv,
+    tab: Tab,
+    panel_visible: bool,
+    drawn: usize,
     error: Option<String>,
     pending_ped: Option<String>,
 }
@@ -612,7 +764,10 @@ impl PedsViewer {
             viewport: Viewport3d::orbit(),
             scene: Scene::default(),
             framed: false,
-            show_skeleton: false,
+            venv: ViewEnv::default(),
+            tab: Tab::Ped,
+            panel_visible: true,
+            drawn: 0,
             error: None,
             pending_ped: Some("A_F_Y_Beach_01".into()),
         }
@@ -828,321 +983,438 @@ impl PedsViewer {
 
     fn side_panel(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
         let ctx = ui.ctx().clone();
-        super::panel_scroll(ui, "peds_side_scroll", |ui| {
-            ui.heading("Peds");
-            if self.catalog.is_none() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Reading peds...");
-                });
+        ui.horizontal(|ui| {
+            ui.weak("Tools");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(">>")
+                    .on_hover_text("Hide the tools panel")
+                    .clicked()
+                {
+                    self.panel_visible = false;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            for (t, name) in TABS {
+                ui.selectable_value(&mut self.tab, t, name);
             }
-            ui.label("Ped name:");
-            ui.text_edit_singleline(&mut self.filter);
-            let mut clicked: Option<String> = None;
-            if let Some(cat) = &self.catalog {
-                let f = self.filter.to_ascii_lowercase();
-                let list: Vec<&PedInitData> = cat
-                    .peds
-                    .iter()
-                    .filter(|p| f.is_empty() || p.name.to_ascii_lowercase().contains(&f))
-                    .collect();
-                egui::ScrollArea::vertical()
-                    .id_salt("pedlist")
-                    .max_height(180.0)
-                    .show_rows(ui, 18.0, list.len(), |ui, range| {
-                        for p in &list[range] {
-                            if ui
-                                .selectable_label(
-                                    p.name.eq_ignore_ascii_case(&self.selected),
-                                    &p.name,
-                                )
-                                .clicked()
-                            {
-                                clicked = Some(p.name.clone());
-                            }
-                        }
+        });
+        ui.separator();
+        let tab = self.tab;
+        super::panel_scroll(ui, ("peds_side_scroll", tab), |ui| {
+            if tab == Tab::Ped {
+                if self.catalog.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading peds...");
                     });
-                ui.label(format!("{} peds ({} shown)", cat.peds.len(), list.len()));
-            }
-            if let Some(n) = clicked {
-                self.start_load(&ctx, &n);
-            }
-            if self.load.is_some() {
+                }
+                let mut clicked: Option<String> = None;
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading ped...");
-                });
-            }
-            if let Some(e) = &self.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, e);
-            }
-            ui.separator();
-
-            let mut set_comp: Option<(usize, Option<usize>)> = None;
-            if let Some(st) = &self.ped {
-                ui.label(format!(
-                    "{} - ymt: {}, ydd: {}, ytd: {}, skeleton: {} bones",
-                    st.assets.name,
-                    st.assets.variation.is_some(),
-                    st.assets.ydd.is_some(),
-                    st.assets.ytd.is_some(),
-                    st.assets.bone_count
-                ));
-                ui.label(format!(
-                    "Files: {} drawables, {} textures, {} props",
-                    st.assets.drawable_files.len(),
-                    st.assets.texture_files.len(),
-                    st.assets.prop_drawable_files.len()
-                ));
-                ui.collapsing("Components", |ui| {
-                    for (c, cname) in COMPONENT_TYPE_NAMES.iter().enumerate() {
-                        let items = &st.items[c];
-                        let cur = st.selected[c];
-                        let text = cur
-                            .and_then(|i| items.get(i))
-                            .map(|i| i.label.clone())
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{cname}:"));
-                            ui.add_enabled_ui(!items.is_empty(), |ui| {
-                                egui::ComboBox::from_id_salt(("comp", c))
-                                    .selected_text(text)
-                                    .width(190.0)
-                                    .height(320.0)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(cur.is_none(), "(none)").clicked() {
-                                            set_comp = Some((c, None));
+                    ui.label("Ped:");
+                    let r = egui::ComboBox::from_id_salt("ped_name")
+                        .selected_text(self.selected.as_str())
+                        .width(200.0)
+                        .height(360.0)
+                        .show_ui(ui, |ui| {
+                            // type to narrow the list (the combo of CodeWalker auto-completes)
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .hint_text("Type to search")
+                                    .desired_width(180.0),
+                            )
+                            .request_focus();
+                            if let Some(cat) = &self.catalog {
+                                let f = self.filter.to_ascii_lowercase();
+                                let list: Vec<&PedInitData> = cat
+                                    .peds
+                                    .iter()
+                                    .filter(|p| {
+                                        f.is_empty() || p.name.to_ascii_lowercase().contains(&f)
+                                    })
+                                    .collect();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("pedlist")
+                                    .max_height(300.0)
+                                    .show_rows(ui, 18.0, list.len(), |ui, range| {
+                                        for p in &list[range] {
+                                            if ui
+                                                .selectable_label(
+                                                    p.name.eq_ignore_ascii_case(&self.selected),
+                                                    &p.name,
+                                                )
+                                                .clicked()
+                                            {
+                                                clicked = Some(p.name.clone());
+                                            }
                                         }
+                                    });
+                            }
+                        });
+                    if r.inner.is_none() {
+                        self.filter.clear();
+                    }
+                });
+                if let Some(n) = clicked {
+                    self.start_load(&ctx, &n);
+                }
+                if self.load.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading ped...");
+                    });
+                }
+                if let Some(e) = &self.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                }
+                ui.separator();
+
+                let mut set_comp: Option<(usize, Option<usize>)> = None;
+                if let Some(st) = &self.ped {
+                    ui.label("Components:");
+                    {
+                        for (c, cname) in COMPONENT_TYPE_NAMES.iter().enumerate() {
+                            let items = &st.items[c];
+                            let cur = st.selected[c];
+                            let text = cur
+                                .and_then(|i| items.get(i))
+                                .map(|i| i.label.clone())
+                                .unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{cname}:"));
+                                ui.add_enabled_ui(!items.is_empty(), |ui| {
+                                    egui::ComboBox::from_id_salt(("comp", c))
+                                        .selected_text(text)
+                                        .width(190.0)
+                                        .height(320.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(cur.is_none(), " ").clicked() {
+                                                set_comp = Some((c, None));
+                                            }
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("peds_scroll_2")
+                                                .max_height(300.0)
+                                                .show_rows(ui, 18.0, items.len(), |ui, range| {
+                                                    for i in range {
+                                                        if ui
+                                                            .selectable_label(
+                                                                cur == Some(i),
+                                                                &items[i].label,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            set_comp = Some((c, Some(i)));
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                });
+                            });
+                        }
+                    }
+                }
+                if let Some((c, s)) = set_comp {
+                    self.set_component(&ctx, c, s);
+                }
+
+                // props
+                let mut add_prop: Option<(usize, String, String)> = None;
+                let mut clear_props = false;
+                if let Some(st) = &self.ped
+                    && let Some(vi) = &st.assets.variation
+                {
+                    ui.collapsing(format!("Props ({})", vi.props.len()), |ui| {
+                        if ui.button("Remove all props").clicked() {
+                            clear_props = true;
+                        }
+                        for (anchor, aname) in PROP_ANCHOR_NAMES.iter().enumerate() {
+                            let list: Vec<(usize, &cw_formats::peds::PedPropMetaData)> = vi
+                                .props
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.anchor_id as usize == anchor)
+                                .collect();
+                            if list.is_empty() {
+                                continue;
+                            }
+                            let cur = st.prop_selected.get(&anchor).copied();
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{aname}:"));
+                                egui::ComboBox::from_id_salt(("prop", anchor))
+                                    .selected_text(cur.map(|i| format!("#{i}")).unwrap_or_default())
+                                    .height(300.0)
+                                    .show_ui(ui, |ui| {
                                         egui::ScrollArea::vertical()
-                                            .id_salt("peds_scroll_2")
-                                            .max_height(300.0)
-                                            .show_rows(ui, 18.0, items.len(), |ui, range| {
-                                                for i in range {
-                                                    if ui
-                                                        .selectable_label(
-                                                            cur == Some(i),
-                                                            &items[i].label,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        set_comp = Some((c, Some(i)));
+                                            .id_salt("peds_scroll_3")
+                                            .max_height(280.0)
+                                            .show(ui, |ui| {
+                                                for (n, (_, p)) in list.iter().enumerate() {
+                                                    for alt in 0..=p.num_alternatives as usize {
+                                                        let dn = p.drawable_name(n, alt);
+                                                        let tn = p.texture_name(n, 0);
+                                                        if ui
+                                                            .selectable_label(
+                                                                false,
+                                                                format!("{dn} + a"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            add_prop =
+                                                                Some((anchor, dn, tn.clone()));
+                                                        }
                                                     }
                                                 }
                                             });
                                     });
                             });
-                        });
-                    }
-                });
-            }
-            if let Some((c, s)) = set_comp {
-                self.set_component(&ctx, c, s);
-            }
-
-            // props
-            let mut add_prop: Option<(usize, String, String)> = None;
-            let mut clear_props = false;
-            if let Some(st) = &self.ped
-                && let Some(vi) = &st.assets.variation
-            {
-                ui.collapsing(format!("Props ({})", vi.props.len()), |ui| {
-                    if ui.button("Remove all props").clicked() {
-                        clear_props = true;
-                    }
-                    for (anchor, aname) in PROP_ANCHOR_NAMES.iter().enumerate() {
-                        let list: Vec<(usize, &cw_formats::peds::PedPropMetaData)> = vi
-                            .props
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| p.anchor_id as usize == anchor)
-                            .collect();
-                        if list.is_empty() {
-                            continue;
                         }
-                        let cur = st.prop_selected.get(&anchor).copied();
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{aname}:"));
-                            egui::ComboBox::from_id_salt(("prop", anchor))
-                                .selected_text(cur.map(|i| format!("#{i}")).unwrap_or_default())
-                                .height(300.0)
-                                .show_ui(ui, |ui| {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("peds_scroll_3")
-                                        .max_height(280.0)
-                                        .show(ui, |ui| {
-                                            for (n, (_, p)) in list.iter().enumerate() {
-                                                for alt in 0..=p.num_alternatives as usize {
-                                                    let dn = p.drawable_name(n, alt);
-                                                    let tn = p.texture_name(n, 0);
-                                                    if ui
-                                                        .selectable_label(
-                                                            false,
-                                                            format!("{dn} + a"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        add_prop = Some((anchor, dn, tn.clone()));
-                                                    }
-                                                }
-                                            }
-                                        });
-                                });
-                        });
-                    }
-                });
-            }
-            if clear_props && let Some(st) = self.ped.as_mut() {
-                if let Some(r) = cx.renderer.as_deref_mut() {
-                    for (_, p) in st.props.iter_mut() {
-                        p.free(r);
-                    }
+                    });
                 }
-                st.props.clear();
-                st.prop_selected.clear();
-            }
-            if let Some((anchor, dn, tn)) = add_prop
-                && let Some(st) = self.ped.as_mut()
-            {
-                // one prop per anchor
-                if let Some(r) = cx.renderer.as_deref_mut() {
-                    for (a, p) in st.props.iter_mut() {
-                        if *a == anchor {
+                if clear_props && let Some(st) = self.ped.as_mut() {
+                    if let Some(r) = cx.renderer.as_deref_mut() {
+                        for (_, p) in st.props.iter_mut() {
                             p.free(r);
                         }
                     }
+                    st.props.clear();
+                    st.prop_selected.clear();
                 }
-                st.props.retain(|(a, _)| *a != anchor);
-                st.prop_selected.insert(anchor, 0);
-                let assets = st.assets.clone();
-                let bc = self.ocx.supports_bc;
-                self.prop_jobs.push((
-                    anchor,
-                    Pending::spawn(&ctx, "loading prop", move || {
-                        load_prop(&assets, &dn, &tn, anchor, bc)
-                    }),
-                ));
-            }
-            ui.separator();
+                if let Some((anchor, dn, tn)) = add_prop
+                    && let Some(st) = self.ped.as_mut()
+                {
+                    // one prop per anchor
+                    if let Some(r) = cx.renderer.as_deref_mut() {
+                        for (a, p) in st.props.iter_mut() {
+                            if *a == anchor {
+                                p.free(r);
+                            }
+                        }
+                    }
+                    st.props.retain(|(a, _)| *a != anchor);
+                    st.prop_selected.insert(anchor, 0);
+                    let assets = st.assets.clone();
+                    let bc = self.ocx.supports_bc;
+                    self.prop_jobs.push((
+                        anchor,
+                        Pending::spawn(&ctx, "loading prop", move || {
+                            load_prop(&assets, &dn, &tn, anchor, bc)
+                        }),
+                    ));
+                }
+                ui.separator();
 
-            // animations
-            let mut load_dict: Option<String> = None;
-            let mut dict_changed = false;
-            ui.label("Animation:");
-            ui.horizontal(|ui| {
-                ui.label("Clip dictionary:");
-                let r = ui.text_edit_singleline(&mut self.dict_text);
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    dict_changed = true;
-                }
-            });
-            if let Some(cat) = &self.catalog {
-                let t = self.dict_text.to_ascii_lowercase();
-                if !t.is_empty() && !cat.ycds.contains(&t) {
-                    let matches: Vec<&String> =
-                        cat.ycds.iter().filter(|y| y.contains(&t)).take(8).collect();
-                    for m in matches {
-                        if ui.small_button(m).clicked() {
-                            self.dict_text = m.clone();
-                            dict_changed = true;
+                // animations
+                let mut load_dict: Option<String> = None;
+                let mut dict_changed = false;
+                ui.label("Animation:");
+                ui.horizontal(|ui| {
+                    ui.label("Clip Dict:");
+                    let r = ui.text_edit_singleline(&mut self.dict_text);
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        dict_changed = true;
+                    }
+                });
+                if let Some(cat) = &self.catalog {
+                    let t = self.dict_text.to_ascii_lowercase();
+                    if !t.is_empty() && !cat.ycds.contains(&t) {
+                        let matches: Vec<&String> =
+                            cat.ycds.iter().filter(|y| y.contains(&t)).take(8).collect();
+                        for m in matches {
+                            if ui.small_button(m).clicked() {
+                                self.dict_text = m.clone();
+                                dict_changed = true;
+                            }
                         }
                     }
                 }
-            }
-            if dict_changed {
-                load_dict = Some(self.dict_text.clone());
-            }
-            if let Some(n) = load_dict {
-                self.load_clip_dict(&ctx, &n);
-            }
-            if self.clip_job.is_some() {
-                ui.spinner();
-            }
-            if let Some(st) = self.ped.as_mut() {
-                match st.anim.clips.clone() {
-                    Some(c) => {
-                        let cur = st
-                            .anim
-                            .selected
-                            .and_then(|h| c.clips.iter().find(|x| x.0 == h))
-                            .map(|x| x.1.clone())
-                            .unwrap_or_default();
-                        egui::ComboBox::from_id_salt("clip")
-                            .selected_text(if cur.is_empty() { "(none)" } else { &cur })
-                            .height(300.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(st.anim.selected.is_none(), "(none)")
-                                    .clicked()
-                                {
-                                    st.anim.selected = None;
-                                    st.anim.dirty = true;
-                                    st.repose = true;
-                                }
-                                egui::ScrollArea::vertical()
-                                    .id_salt("peds_scroll_4")
-                                    .max_height(280.0)
-                                    .show_rows(ui, 18.0, c.clips.len(), |ui, range| {
-                                        for i in range {
-                                            let (h, label) = &c.clips[i];
-                                            if ui
-                                                .selectable_label(
-                                                    st.anim.selected == Some(*h),
-                                                    label,
-                                                )
-                                                .clicked()
-                                            {
-                                                st.anim.selected = Some(*h);
-                                                st.anim.time = 0.0;
-                                                st.anim.dirty = true;
-                                                st.repose = true;
-                                            }
+                if dict_changed {
+                    load_dict = Some(self.dict_text.clone());
+                }
+                if let Some(n) = load_dict {
+                    self.load_clip_dict(&ctx, &n);
+                }
+                if self.clip_job.is_some() {
+                    ui.spinner();
+                }
+                if let Some(st) = self.ped.as_mut() {
+                    match st.anim.clips.clone() {
+                        Some(c) => {
+                            let cur = st
+                                .anim
+                                .selected
+                                .and_then(|h| c.clips.iter().find(|x| x.0 == h))
+                                .map(|x| x.1.clone())
+                                .unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.label("Clip:");
+                                egui::ComboBox::from_id_salt("clip")
+                                    .selected_text(cur.as_str())
+                                    .height(300.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(st.anim.selected.is_none(), " ")
+                                            .clicked()
+                                        {
+                                            st.anim.selected = None;
+                                            st.anim.dirty = true;
+                                            st.repose = true;
                                         }
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("peds_scroll_4")
+                                            .max_height(280.0)
+                                            .show_rows(ui, 18.0, c.clips.len(), |ui, range| {
+                                                for i in range {
+                                                    let (h, label) = &c.clips[i];
+                                                    if ui
+                                                        .selectable_label(
+                                                            st.anim.selected == Some(*h),
+                                                            label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        st.anim.selected = Some(*h);
+                                                        st.anim.time = 0.0;
+                                                        st.anim.dirty = true;
+                                                        st.repose = true;
+                                                    }
+                                                }
+                                            });
                                     });
                             });
-                        match st.anim.clip() {
-                            Some(clip) => ui.label(format!(
-                                "{} clips, duration {:.2}s",
-                                c.clips.len(),
-                                clip.duration()
-                            )),
-                            None => ui.label(format!("{} clips", c.clips.len())),
-                        };
-                        if st.pose.is_none() {
-                            ui.weak("The ped has no skeleton (.yft): nothing to animate.");
-                        } else if st.anim.selected.is_some() {
-                            st.anim.controls_ui(ui);
+                            if ui
+                                .checkbox(&mut st.anim.root_motion, "Enable root motion")
+                                .changed()
+                            {
+                                st.anim.dirty = true;
+                                st.repose = true;
+                            }
+                            if st.pose.is_none() {
+                                ui.weak("The ped has no skeleton (.yft): nothing to animate.");
+                            } else if st.anim.selected.is_some() {
+                                ui.collapsing("Playback", |ui| st.anim.controls_ui(ui));
+                            }
                         }
-                    }
-                    None => {
-                        ui.label("(no clip dictionary loaded)");
+                        None => {
+                            ui.label("(no clip dictionary loaded)");
+                        }
                     }
                 }
             }
-            ui.separator();
-            ui.collapsing("Options", |ui| {
-                let o = &mut self.viewport.options;
+            if tab == Tab::Options {
                 let line = cx
                     .renderer
                     .as_ref()
                     .is_some_and(|r| r.supports_polygon_line());
-                ui.add_enabled(line, egui::Checkbox::new(&mut o.wireframe, "Wireframe"));
-                ui.checkbox(&mut o.textured, "Textured");
-                ui.checkbox(&mut o.backface_cull, "Back-face culling");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut o.shading, Shading::Lit, "Lit");
-                    ui.selectable_value(&mut o.shading, Shading::Unlit, "Unlit");
-                    ui.selectable_value(&mut o.shading, Shading::Normals, "Normals");
-                });
-                ui.checkbox(&mut o.show_grid, "Grid");
-                ui.checkbox(&mut o.show_sky, "Sky");
-                ui.checkbox(&mut self.show_skeleton, "Skeletons");
-            });
-            if ui.button("Reset camera").clicked() {
-                self.framed = false;
-                self.viewport.camera.set_mode(CameraMode::Orbit);
+                self.venv.lighting_ui(ui);
+                ui.add_space(4.0);
+                self.venv
+                    .render_ui(ui, &mut self.viewport.options.wireframe, line, "ped", None);
+                ui.separator();
+                if ui.button("Reset camera").clicked() {
+                    self.framed = false;
+                    self.viewport.camera.set_mode(CameraMode::Orbit);
+                }
             }
-            if let Some(st) = &self.ped {
-                ui.collapsing("Details", |ui| {
+            if tab == Tab::Models
+                && let Some(st) = self.ped.as_mut()
+            {
+                // `UpdateModelsUI`: the models of every component drawable; the checked
+                // detail level is the one drawn
+                for (c, part) in st.parts.iter_mut().enumerate() {
+                    let Some(part) = part else { continue };
+                    let cname = COMPONENT_TYPE_NAMES.get(c).copied().unwrap_or("");
+                    for (lod, lod_name) in LOD_NAMES.iter().enumerate() {
+                        for (mi, m) in part.conv.lods[lod].iter().enumerate() {
+                            let n = m.geometries.len();
+                            let mut on = part.visible && part.lod == lod;
+                            let label = format!(
+                                "{cname}: {lod_name} {} ({n} geometr{})",
+                                mi + 1,
+                                if n != 1 { "ies" } else { "y" }
+                            );
+                            let id = ui.make_persistent_id(("ped_model_node", c, lod, mi));
+                            let mut changed = false;
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                id,
+                                lod == 0,
+                            )
+                            .show_header(ui, |ui| {
+                                changed = ui.checkbox(&mut on, label).changed();
+                            })
+                            .body(|ui| {
+                                for g in &m.geometries {
+                                    ui.label(format!(
+                                        "{} verts, {}",
+                                        g.info.vertices, g.info.shader
+                                    ));
+                                }
+                            });
+                            if changed {
+                                if on {
+                                    part.lod = lod;
+                                }
+                                part.visible = on;
+                                st.repose = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if tab == Tab::Textures
+                && let Some(st) = &self.ped
+            {
+                for (c, part) in st.parts.iter().enumerate() {
+                    let Some(part) = part else { continue };
+                    let cname = COMPONENT_TYPE_NAMES.get(c).copied().unwrap_or("");
+                    for (lod, lod_name) in LOD_NAMES.iter().enumerate() {
+                        for (mi, m) in part.conv.lods[lod].iter().enumerate() {
+                            egui::CollapsingHeader::new(format!("{cname}: {lod_name} {}", mi + 1))
+                                .id_salt(("ped_tex_node", c, lod, mi))
+                                .default_open(lod == 0)
+                                .show(ui, |ui| {
+                                    for g in &m.geometries {
+                                        ui.label(format!(
+                                            "{} verts, {}",
+                                            g.info.vertices, g.info.shader
+                                        ));
+                                        ui.indent(("ped_tex_geom", c, lod, mi), |ui| {
+                                            for (p, t, found) in &g.info.textures {
+                                                if *found {
+                                                    ui.label(format!("{p}: {t}"));
+                                                } else {
+                                                    ui.colored_label(
+                                                        egui::Color32::LIGHT_RED,
+                                                        format!("{p}: {t}"),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                    }
+                }
+            }
+            if tab == Tab::Details
+                && let Some(st) = &self.ped
+            {
+                {
+                    ui.label(format!(
+                        "{} - ymt: {}, ydd: {}, ytd: {}, skeleton: {} bones",
+                        st.assets.name,
+                        st.assets.variation.is_some(),
+                        st.assets.ydd.is_some(),
+                        st.assets.ytd.is_some(),
+                        st.assets.bone_count
+                    ));
+                    ui.label(format!(
+                        "Files: {} drawables, {} textures, {} props",
+                        st.assets.drawable_files.len(),
+                        st.assets.texture_files.len(),
+                        st.assets.prop_drawable_files.len()
+                    ));
                     ui.label(format!(
                         "ymt: {}",
                         st.assets.ymt_paths.last().cloned().unwrap_or_default()
@@ -1161,7 +1433,7 @@ impl PedsViewer {
                     ] {
                         ui.label(format!("{k}: {v}"));
                     }
-                });
+                }
             }
         });
     }
@@ -1169,7 +1441,7 @@ impl PedsViewer {
 
 impl Viewer for PedsViewer {
     fn title(&self) -> String {
-        "Peds".to_string()
+        "Ped Viewer".to_string()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
@@ -1184,11 +1456,39 @@ impl Viewer for PedsViewer {
                 ctx.request_repaint();
             }
         }
-        egui::Panel::right("peds_side")
-            .resizable(true)
-            .default_size(330.0)
-            .size_range(160.0..=900.0)
-            .show(ui, |ui| self.side_panel(ui, cx));
+        if let Some(e) = self.venv.poll(&ctx, &self.ocx, cx.renderer.as_deref_mut()) {
+            self.error = Some(e);
+        }
+        self.venv.apply(&mut self.viewport.options);
+        if self.venv.opts.status_bar {
+            egui::Panel::bottom("peds_status").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(if self.load.is_some() {
+                        "Loading..."
+                    } else {
+                        self.selected.as_str()
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!("Drawn: {} geom", self.drawn));
+                    });
+                });
+            });
+        }
+        if self.venv.opts.error_console {
+            egui::Panel::bottom("peds_console")
+                .resizable(true)
+                .default_size(90.0)
+                .show(ui, |ui| {
+                    ui.label(self.error.as_deref().unwrap_or(""));
+                });
+        }
+        if self.panel_visible {
+            egui::Panel::right("peds_side")
+                .resizable(true)
+                .default_size(330.0)
+                .size_range(220.0..=900.0)
+                .show(ui, |ui| self.side_panel(ui, cx));
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let Some(renderer) = cx.renderer.as_deref_mut() else {
                 ui.label("3D rendering is not available (no wgpu device).");
@@ -1243,7 +1543,7 @@ impl Viewer for PedsViewer {
                         &mut bounds,
                     );
                 }
-                if self.show_skeleton {
+                if self.venv.opts.skeletons {
                     match &st.pose {
                         Some(p) => {
                             for i in 0..p.len() {
@@ -1268,7 +1568,25 @@ impl Viewer for PedsViewer {
                 self.framed = true;
                 frame(&mut self.viewport, &bounds);
             }
-            let _ = self.viewport.show(ui, renderer, &self.scene);
+            self.drawn = self.scene.instances.len();
+            self.venv.add_grid(&mut self.scene);
+            let out = self
+                .venv
+                .show(ui, &mut self.viewport, renderer, &self.scene);
+            if !self.panel_visible {
+                egui::Area::new(egui::Id::unique("peds_show_tools"))
+                    .fixed_pos(egui::pos2(out.rect.max.x - 34.0, out.rect.min.y + 6.0))
+                    .order(egui::Order::Middle)
+                    .show(&ctx, |ui| {
+                        if ui
+                            .button("<<")
+                            .on_hover_text("Show the tools panel")
+                            .clicked()
+                        {
+                            self.panel_visible = true;
+                        }
+                    });
+            }
         });
     }
 
@@ -1326,6 +1644,44 @@ mod tests {
             ..Default::default()
         };
         RpfManager::init(&game, &opts).ok()
+    }
+
+    /// The sarong of `a_f_y_beach_01` is a cloth (`ped_cloth` shader): its vertices are bound
+    /// to the cloth vertices of `a_f_y_beach_01.yld`, not to bones, and have to end up around
+    /// the hips instead of the spikes the blend data gives when read as bone weights.
+    #[test]
+    #[ignore = "needs the game"]
+    fn beach_ped_cloth_sits_on_the_hips() {
+        let Some(mgr) = manager() else { return };
+        let init = PedInitData {
+            name: "a_f_y_beach_01".into(),
+            ..Default::default()
+        };
+        let loaded = load_ped(&mgr, &init, true);
+        assert!(!loaded.assets.cloth_files.is_empty(), "the ped's yld");
+        let (_, _, part) = loaded
+            .defaults
+            .iter()
+            .find(|(_, i, _)| i.drawable_name.starts_with("accs_"))
+            .expect("the accs component");
+        let mut cloth = 0;
+        for g in part.conv.lods[0].iter().flat_map(|m| &m.geometries) {
+            if g.info.shader != "ped_cloth" {
+                continue;
+            }
+            cloth += 1;
+            let me = &g.mesh;
+            assert!(me.blend_indices.iter().all(|b| b[2] != 255));
+            for (p, w) in me.positions.iter().zip(&me.blend_weights) {
+                // around the hips: within 0.45 m of the axis, between the knees and the waist
+                assert!(
+                    p.truncate().length() < 0.45 && p.z > -0.75 && p.z < 0.3,
+                    "{p}"
+                );
+                assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+            }
+        }
+        assert!(cloth > 0, "a ped_cloth geometry");
     }
 
     /// Real game data on the GPU: `player_zero` plays a walk clip; the skinned meshes of the

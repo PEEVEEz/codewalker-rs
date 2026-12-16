@@ -29,7 +29,7 @@ use cw_formats::carcols::{
 };
 use cw_formats::vehicles::{VehicleInitData, VehiclesFile};
 use cw_formats::vehicles_util::name_hash;
-use cw_render::{Aabb, Renderer, Scene, Shading, Viewport3d, egui};
+use cw_render::{Aabb, Renderer, Scene, Viewport3d, egui};
 use cw_resource::frag::FragDrawableSource;
 use cw_resource::texture::TextureDictionary;
 use cw_rpf::RpfManager;
@@ -38,12 +38,13 @@ use glam::{Mat4, Vec3};
 use super::gamedata::{
     Part, best_entry, entries_named, entry_xml, frame, load_model, pick_best, ytd_named,
 };
+use super::viewenv::ViewEnv;
 use super::{OpenCtx, Pending, ViewCtx, Viewer};
 use crate::convert::{
     ModelFile, TextureCtx, TextureSet, collision_colour, convert_drawable, texture_input,
     texture_key,
 };
-use crate::world::tool_panel::{NOT_IMPLEMENTED, render_mode_of, time_label};
+use crate::world::tool_panel::NOT_IMPLEMENTED;
 
 /// `VWT_*` wheel type names in the order of the `Wheels` lists of `carcols.ymt`.
 pub const WHEEL_TYPES: [&str; 13] = [
@@ -1043,7 +1044,7 @@ pub fn load_vehicle_livery(
 /// alpha: the adder's windscreen has about 8 / 255 there, its side windows 255. CodeWalker's
 /// `BasicPS` multiplies the alpha by it, which leaves such a windscreen invisible; the game
 /// draws it like the other windows, so the vertex alpha of these shaders is dropped here.
-fn opaque_glass_vertices(
+pub fn opaque_glass_vertices(
     mut conv: crate::convert::ConvertedDrawable,
 ) -> crate::convert::ConvertedDrawable {
     for g in conv
@@ -1119,6 +1120,153 @@ pub fn load_mod_part(
     let shader_for = |g: &cw_resource::drawable::DrawableGeometry| s.shader_for(g);
     let conv = opaque_glass_vertices(convert_drawable(name, s.base, &shader_for, &mut tex, None));
     Ok(Part::new(name, "mod", conv, Mat4::IDENTITY))
+}
+/// A physics child of a fragment, placed like CodeWalker's `Renderable.Init`.
+pub struct FragChild {
+    /// Name of the physics group of the child. The drawable is named after its bone
+    /// (`<bone> (damaged)` for the damaged one).
+    pub group: String,
+    pub conv: crate::convert::ConvertedDrawable,
+    /// Child -> fragment space.
+    pub transform: Mat4,
+    /// Per LOD and model: applied before [`Self::transform`].
+    pub model_transforms: [Vec<Mat4>; 4],
+}
+
+/// The physics children of a fragment as `Renderer.RenderFragment` draws them (the Model
+/// Viewer and the Vehicle Viewer share it): the drawables of the children of physics LOD 1 at
+/// their frag transforms, and for wheel children without a model the front / rear wheel's.
+pub fn frag_children(
+    frag: &cw_resource::frag::FragType,
+    tex: &mut TextureCtx<'_>,
+) -> Vec<FragChild> {
+    let skeleton = frag
+        .parent_drawable()
+        .and_then(|d| d.base.skeleton.as_ref());
+    let mats = skeleton.map(|s| s.bind_pose_matrices()).unwrap_or_default();
+    let bone_name = |tag: u16| -> String {
+        skeleton
+            .and_then(|sk| {
+                let i = sk.bone_index_by_tag(tag)?;
+                mats.get(i)?;
+                Some(sk.bones.get(i)?.name.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| format!("tag{tag}"))
+    };
+    let Some(lod1) = frag
+        .physics_lod_group
+        .as_ref()
+        .and_then(|g| g.physics_lod1.as_ref())
+    else {
+        return Vec::new();
+    };
+    let pose: Vec<Mat4> = frag
+        .bone_transforms
+        .as_ref()
+        .map(|b| b.items.iter().map(pose_matrix).collect())
+        .unwrap_or_default();
+    let bone_count = skeleton.map_or(0, |s| s.bones.len());
+    let place = |conv: &crate::convert::ConvertedDrawable, xf: Option<Mat4>| {
+        let per_model = |f: &dyn Fn(bool, usize) -> Mat4| -> [Vec<Mat4>; 4] {
+            std::array::from_fn(|l| {
+                conv.lods[l]
+                    .iter()
+                    .map(|m| f(m.is_skin, m.bone_index as usize))
+                    .collect()
+            })
+        };
+        match (xf, skeleton) {
+            (_, None) => (Mat4::IDENTITY, Default::default()),
+            (Some(f), Some(_)) => {
+                let inv = f.inverse();
+                (
+                    f,
+                    per_model(&|skin, _| if skin { inv } else { Mat4::IDENTITY }),
+                )
+            }
+            (None, Some(sk)) => (
+                Mat4::IDENTITY,
+                per_model(&|skin, bi| {
+                    if skin {
+                        Mat4::IDENTITY
+                    } else {
+                        model_bone_transform(sk, &pose, bi)
+                    }
+                }),
+            ),
+        }
+    };
+    let mut out: Vec<FragChild> = Vec::new();
+    let (mut wheel_f, mut wheel_r) = (None, None);
+    let mut wheel_empty: Vec<(u16, String, String, Option<Mat4>)> = Vec::new();
+    for (ci, c) in lod1.children.iter().enumerate() {
+        let bn = bone_name(c.bone_tag);
+        let xf = frag_child_transform(lod1, ci, c.bone_tag);
+        let group = lod1
+            .groups
+            .get(c.group_index as usize)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let mut drawn = false;
+        for (slot, dr) in [(1, &c.drawable1), (2, &c.drawable2)] {
+            let Some(dr) = dr else { continue };
+            let name = if slot == 1 {
+                bn.clone()
+            } else {
+                format!("{bn} (damaged)")
+            };
+            let shader_for = |g: &cw_resource::drawable::DrawableGeometry| frag.shader_for(dr, g);
+            let mut conv =
+                opaque_glass_vertices(convert_drawable(&name, &dr.base, &shader_for, tex, None));
+            conv.bind_skeleton(bone_count);
+            if conv.lods.iter().all(|l| l.is_empty()) {
+                continue;
+            }
+            if slot == 1 {
+                drawn = true;
+                if WHEEL_FRONT_TAGS.contains(&c.bone_tag) {
+                    wheel_f = Some(ci);
+                } else if WHEEL_REAR_TAGS.contains(&c.bone_tag) {
+                    wheel_r = Some(ci);
+                }
+            }
+            let (transform, model_transforms) = place(&conv, xf);
+            out.push(FragChild {
+                group: group.clone(),
+                conv,
+                transform,
+                model_transforms,
+            });
+        }
+        if !drawn && is_wheel_tag(c.bone_tag) {
+            wheel_empty.push((c.bone_tag, bn, group, xf));
+        }
+    }
+    for (t, bn, group, xf) in wheel_empty {
+        let src = if WHEEL_FRONT_TAGS.contains(&t) {
+            wheel_f.or(wheel_r)
+        } else {
+            wheel_r.or(wheel_f)
+        };
+        let Some(dr) = src
+            .and_then(|ci| lod1.children.get(ci))
+            .and_then(|c| c.drawable1.as_ref())
+        else {
+            continue;
+        };
+        let shader_for = |g: &cw_resource::drawable::DrawableGeometry| frag.shader_for(dr, g);
+        let mut conv =
+            opaque_glass_vertices(convert_drawable(&bn, &dr.base, &shader_for, tex, None));
+        conv.bind_skeleton(bone_count);
+        let (transform, model_transforms) = place(&conv, xf);
+        out.push(FragChild {
+            group,
+            conv,
+            transform,
+            model_transforms,
+        });
+    }
+    out
 }
 
 /// The livery sampler of the `vehicle_paint*` shaders.
@@ -1273,111 +1421,6 @@ const EXTRA_TABS: [(Tab, &str); 6] = [
     (Tab::Extras, "Extras"),
     (Tab::Info, "Info"),
 ];
-
-/// `GridSizeComboBox.Items`.
-const GRID_SIZES: [&str; 4] = ["0.1", "1.0", "10", "100"];
-/// `GridCountComboBox.Items`.
-const GRID_COUNTS: [&str; 4] = ["20", "40", "60", "100"];
-/// `RenderModeComboBox.Items`.
-const RENDER_MODES: [&str; 9] = [
-    "Default",
-    "Single texture",
-    "Vertex normals",
-    "Vertex tangents",
-    "Vertex colour 1",
-    "Vertex colour 2",
-    "Texture coord 1",
-    "Texture coord 2",
-    "Texture coord 3",
-];
-/// `TextureCoordsComboBox.Items`.
-const TEX_COORDS: [&str; 3] = ["Texture coord 1", "Texture coord 2", "Texture coord 3"];
-
-/// The Options tab, with the defaults of CodeWalker's designer and settings.
-struct Options {
-    hdr: bool,
-    shadows: bool,
-    skydome: bool,
-    control_light_dir: bool,
-    /// Minute of the day (`TimeOfDayTrackBar`, 0..=1440).
-    time_of_day: i32,
-    collision: bool,
-    anisotropic: bool,
-    hd_textures: bool,
-    render_mode: usize,
-    tex_sampler: usize,
-    tex_coords: usize,
-    grid: bool,
-    grid_size: usize,
-    grid_count: usize,
-    skeletons: bool,
-    shatter_maps: bool,
-    status_bar: bool,
-    error_console: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            hdr: true,
-            shadows: true,
-            skydome: true,
-            control_light_dir: false,
-            time_of_day: 720,
-            collision: false,
-            anisotropic: true,
-            hd_textures: true,
-            render_mode: 0,
-            tex_sampler: 0,
-            tex_coords: 0,
-            grid: false,
-            grid_size: 1,
-            grid_count: 1,
-            skeletons: false,
-            shatter_maps: false,
-            status_bar: true,
-            error_console: false,
-        }
-    }
-}
-
-/// The world data of the view's environment (`VehicleForm.LoadWorld`): timecycle, weather and
-/// the star field / moon textures of `skydome.ytd`.
-struct EnvData {
-    timecycle: cw_world::timecycle::Timecycle,
-    weather: cw_world::weather::Weather,
-    stars: Option<cw_render::TextureInput>,
-    moon: Option<cw_render::TextureInput>,
-}
-
-/// Load the timecycle, the weather (EXTRASUNNY, like the world view's default) and the sky
-/// textures.
-fn load_env(mgr: &RpfManager, supports_bc: bool) -> Result<EnvData, String> {
-    use crate::world::env_panel::{MOON_HASH, STARFIELD_HASH};
-    let timecycle =
-        cw_world::timecycle::Timecycle::load(mgr).ok_or("timecycle: time.xml not found")?;
-    let mut weather =
-        cw_world::weather::Weather::load(mgr, true).ok_or("weather: weather.xml not found")?;
-    weather.set_next_weather("EXTRASUNNY");
-    weather.current_weather_type = weather.next_weather_type;
-    let dict = best_entry(mgr, "skydome.ytd").and_then(|e| super::gamedata::load_ytd(&e));
-    let find = |hash: u32| {
-        let d = dict.as_ref()?;
-        let i = d.hashes.iter().position(|&h| h == hash)?;
-        texture_input(
-            d.textures.get(i)?,
-            Some((1u64 << 40) + hash as u64),
-            supports_bc,
-        )
-        .ok()
-    };
-    Ok(EnvData {
-        stars: find(STARFIELD_HASH),
-        moon: find(MOON_HASH),
-        timecycle,
-        weather,
-    })
-}
 
 /// The quads and outlines of `Renderer.RenderFragment` with `renderfragwindows`: the glass
 /// windows' projection boxes and the vehicle glass windows' shatter maps.
@@ -1540,11 +1583,7 @@ pub struct VehiclesViewer {
     pending: Option<String>,
     tab: Tab,
     panel_visible: bool,
-    opts: Options,
-    /// `lightdirx` / `lightdiry` (radians) while "Control light direction" is on.
-    light_dir: (f32, f32),
-    env_job: Option<Pending<EnvData>>,
-    env: Option<EnvData>,
+    venv: ViewEnv,
     status: String,
     errors: Vec<String>,
     drawn: usize,
@@ -1557,12 +1596,6 @@ impl VehiclesViewer {
             .manager
             .clone()
             .map(|m| Pending::spawn(ctx, "reading vehicles", move || Ok(load_catalog(&m))));
-        let bc = ocx.supports_bc;
-        let env_job = ocx.manager.clone().map(|m| {
-            Pending::spawn(ctx, "loading timecycle and weather", move || {
-                load_env(&m, bc)
-            })
-        });
         let mut viewport = Viewport3d::orbit();
         viewport.options.show_grid = false;
         Self {
@@ -1598,10 +1631,7 @@ impl VehiclesViewer {
             pending: None,
             tab: Tab::Vehicle,
             panel_visible: true,
-            opts: Options::default(),
-            light_dir: (2.25, 0.65),
-            env_job,
-            env: None,
+            venv: ViewEnv::default(),
             errors: Vec::new(),
             drawn: 0,
         }
@@ -1786,19 +1816,8 @@ impl VehiclesViewer {
                 }
                 Err(e) => self.log_error(cx, e),
             }
-        }
-        if let Some(j) = &mut self.env_job
-            && let Some(r) = j.poll()
-        {
-            self.env_job = None;
-            match r {
-                Ok(d) => {
-                    if let Some(rd) = cx.renderer.as_deref_mut() {
-                        rd.set_sky_textures(d.stars.as_ref(), d.moon.as_ref());
-                    }
-                    self.env = Some(d);
-                }
-                Err(e) => self.log_error(cx, e),
+            if let Some(e) = self.venv.poll(ctx, &self.ocx, cx.renderer.as_deref_mut()) {
+                self.log_error(cx, e);
             }
         }
         if self.catalog.is_some()
@@ -2566,183 +2585,15 @@ impl VehiclesViewer {
             .renderer
             .as_ref()
             .is_some_and(|r| r.supports_polygon_line());
-        let o = &mut self.opts;
-        let todo = |ui: &mut egui::Ui, v: &mut bool, text: &str| {
-            ui.add_enabled(false, egui::Checkbox::new(v, text))
-                .on_disabled_hover_text(NOT_IMPLEMENTED);
-        };
-        ui.checkbox(&mut o.hdr, "HDR rendering");
-        ui.checkbox(&mut o.shadows, "Shadows");
-        ui.checkbox(&mut o.skydome, "Skydome");
-        ui.checkbox(&mut o.control_light_dir, "Control light direction")
-            .on_hover_text("Right-drag in the view to turn the light");
+        self.venv.lighting_ui(ui);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Time of day:");
-            ui.label(time_label(o.time_of_day));
-        });
-        ui.add_enabled(
-            !o.control_light_dir,
-            egui::Slider::new(&mut o.time_of_day, 0..=1440).show_value(false),
-        );
-        ui.add_space(4.0);
-        ui.checkbox(&mut o.collision, "Show collision meshes");
-        ui.add_enabled(
+        self.venv.render_ui(
+            ui,
+            &mut self.viewport.options.wireframe,
             line,
-            egui::Checkbox::new(&mut self.viewport.options.wireframe, "Wireframe"),
+            "veh",
+            Some("Show Window Shatter Maps"),
         );
-        todo(ui, &mut o.anisotropic, "Anisotropic filtering");
-        todo(ui, &mut o.hd_textures, "HD textures");
-        ui.add_space(6.0);
-        egui::Grid::new("veh_render_opts")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Render mode:");
-                if let Some(i) = combo_str(ui, "veh_render_mode", &RENDER_MODES, o.render_mode) {
-                    o.render_mode = i;
-                }
-                ui.end_row();
-                // like CodeWalker, the two combos are only enabled by the Single texture mode
-                let single = o.render_mode == 1;
-                ui.label("Tex sampler:");
-                ui.add_enabled_ui(single, |ui| {
-                    if let Some(i) = combo_str(
-                        ui,
-                        "veh_tex_sampler",
-                        &cw_render::TEXTURE_SAMPLERS,
-                        o.tex_sampler,
-                    ) {
-                        o.tex_sampler = i;
-                    }
-                });
-                ui.end_row();
-                ui.label("Tex coords:");
-                ui.add_enabled_ui(single, |ui| {
-                    if let Some(i) = combo_str(ui, "veh_tex_coords", &TEX_COORDS, o.tex_coords) {
-                        o.tex_coords = i;
-                    }
-                });
-                ui.end_row();
-            });
-        ui.add_space(6.0);
-        ui.checkbox(&mut o.grid, "Grid");
-        egui::Grid::new("veh_grid_opts")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Grid unit size:");
-                if let Some(i) = combo_str(ui, "veh_grid_size", &GRID_SIZES, o.grid_size) {
-                    o.grid_size = i;
-                }
-                ui.end_row();
-                ui.label("Grid count:");
-                if let Some(i) = combo_str(ui, "veh_grid_count", &GRID_COUNTS, o.grid_count) {
-                    o.grid_count = i;
-                }
-                ui.end_row();
-            });
-        ui.add_space(6.0);
-        ui.checkbox(&mut o.skeletons, "Show Skeletons");
-        ui.checkbox(&mut o.shatter_maps, "Show Window Shatter Maps");
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut o.status_bar, "Status bar");
-            ui.checkbox(&mut o.error_console, "Error console");
-        });
-    }
-
-    /// Push the Options tab into the viewport options.
-    fn apply_options(&mut self) {
-        let o = &self.opts;
-        let vo = &mut self.viewport.options;
-        vo.show_grid = false;
-        vo.show_sky = o.skydome;
-        // vertex normals are a shading mode, the other modes have their own render pipelines
-        vo.render_mode = render_mode_of(o.render_mode).unwrap_or_default();
-        vo.texture_sampler = o.tex_sampler.min(cw_render::TEXTURE_SAMPLERS.len() - 1);
-        vo.texture_coord = o.tex_coords.min(2) as u32 + 1;
-        vo.shading = if o.render_mode == 2 {
-            Shading::Normals
-        } else {
-            Shading::Lit
-        };
-        vo.textured = true;
-        // used only until the timecycle is loaded (then the environment's sun is used)
-        if o.control_light_dir {
-            let (az, el) = self.light_dir;
-            vo.sun_dir = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin());
-        } else {
-            vo.sun_dir = crate::world::sun_direction(o.time_of_day as f32 / 60.0);
-        }
-    }
-
-    /// The environment of this frame (`Renderer.Update` + `RenderSkyAndClouds` of the
-    /// Vehicle Viewer): timecycle at the "Time of day", weather, sun / moon light, skydome
-    /// without clouds and moon (`renderclouds` / `rendermoon` are off), HDR and shadows.
-    fn environment(&mut self, dt: f32) -> Option<cw_render::Environment> {
-        use crate::world::env_panel::{EnvOptions, build_environment};
-        use cw_world::weather::{GlobalLights, LightingOptions};
-        let d = self.env.as_mut()?;
-        let o = &self.opts;
-        let hour = o.time_of_day as f32 / 60.0;
-        d.timecycle.set_time(hour);
-        d.weather.update(dt, &d.timecycle);
-        let lo = LightingOptions {
-            control_light_dir: o.control_light_dir,
-            light_dir_x: self.light_dir.0,
-            light_dir_y: self.light_dir.1,
-            hdr: o.hdr,
-            ..LightingOptions::default()
-        };
-        let lights = GlobalLights::compute(&d.timecycle, &d.weather, hour, &lo);
-        let eo = EnvOptions {
-            skydome: o.skydome,
-            shadows: o.shadows,
-            hdr: o.hdr,
-            moon: false,
-            // `VehicleForm`: "shaders.deferred = false; //no point using this here yet"
-            deferred: false,
-            clouds: "None".into(),
-            control_light_dir: o.control_light_dir,
-            light_dir_x: self.light_dir.0.to_degrees(),
-            light_dir_y: self.light_dir.1.to_degrees(),
-            ..EnvOptions::default()
-        };
-        Some(build_environment(&d.weather.current_values, &lights, &eo))
-    }
-
-    /// The grid lines of `UpdateGridVerts`.
-    fn add_grid(&mut self) {
-        let size: f32 = GRID_SIZES[self.opts.grid_size.min(3)]
-            .parse()
-            .unwrap_or(1.0);
-        let count: i32 = GRID_COUNTS[self.opts.grid_count.min(3)]
-            .parse()
-            .unwrap_or(40);
-        let s = size * count as f32 * 0.5;
-        const GRAY: [u8; 4] = [105, 105, 105, 255];
-        const BLACK: [u8; 4] = [0, 0, 0, 255];
-        const RED: [u8; 4] = [139, 0, 0, 255];
-        const GREEN: [u8; 4] = [0, 100, 0, 255];
-        // minor lines first, the main lines last so they are on top
-        for main in [false, true] {
-            for i in 0..=count {
-                if (i % 10 == 0) != main {
-                    continue;
-                }
-                let o = size * i as f32 - s;
-                let (cx, cy) = if !main {
-                    (GRAY, GRAY)
-                } else if o == 0.0 {
-                    (RED, GREEN)
-                } else {
-                    (BLACK, BLACK)
-                };
-                self.scene
-                    .add_line(Vec3::new(o, -s, 0.0), Vec3::new(o, s, 0.0), cy);
-                self.scene
-                    .add_line(Vec3::new(-s, o, 0.0), Vec3::new(s, o, 0.0), cx);
-            }
-        }
     }
 
     /// Build the scene of the vehicle (`Renderer.RenderVehicle`).
@@ -2909,18 +2760,18 @@ impl VehiclesViewer {
                     &mut bounds,
                 );
             }
-            if self.opts.skeletons {
+            if self.venv.opts.skeletons {
                 for (a, b) in &st.data.skeleton_lines {
                     self.scene.add_line(*a, *b, [255, 120, 255, 255]);
                 }
             }
-            if self.opts.collision {
+            if self.venv.opts.collision {
                 for t in &st.data.collision {
                     let c = collision_colour(t, [255, 140, 40, 110]);
                     self.scene.add_triangle(t[0], t[1], t[2], c);
                 }
             }
-            if self.opts.shatter_maps {
+            if self.venv.opts.shatter_maps {
                 let sm = &st.data.shatter;
                 for (a, b) in &sm.lines {
                     self.scene.add_line(*a, *b, [0, 0, 255, 255]);
@@ -2933,9 +2784,7 @@ impl VehiclesViewer {
             }
         }
         self.drawn = self.scene.instances.len();
-        if self.opts.grid {
-            self.add_grid();
-        }
+        self.venv.add_grid(&mut self.scene);
         bounds
     }
 }
@@ -2991,22 +2840,6 @@ fn tab_bar(ui: &mut egui::Ui, cur: &mut Tab, items: &[(Tab, &str)], hover: Optio
             }
         });
     }
-}
-
-/// A combo box of fixed strings; returns the picked index.
-fn combo_str(ui: &mut egui::Ui, id: &str, items: &[&str], cur: usize) -> Option<usize> {
-    let mut pick = None;
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(items.get(cur).copied().unwrap_or(""))
-        .width(130.0)
-        .show_ui(ui, |ui| {
-            for (i, n) in items.iter().enumerate() {
-                if ui.selectable_label(i == cur, *n).clicked() {
-                    pick = Some(i);
-                }
-            }
-        });
-    pick
 }
 
 /// `VMT_BUMPER_F` -> `Bumper f`.
@@ -3141,8 +2974,8 @@ impl Viewer for VehiclesViewer {
     fn ui(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx, cx);
-        self.apply_options();
-        if self.opts.status_bar {
+        self.venv.apply(&mut self.viewport.options);
+        if self.venv.opts.status_bar {
             egui::Panel::bottom("vehicles_status").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(&self.status);
@@ -3152,7 +2985,7 @@ impl Viewer for VehiclesViewer {
                 });
             });
         }
-        if self.opts.error_console {
+        if self.venv.opts.error_console {
             egui::Panel::bottom("vehicles_console")
                 .resizable(true)
                 .default_size(110.0)
@@ -3189,27 +3022,9 @@ impl Viewer for VehiclesViewer {
                 self.framed = true;
                 frame(&mut self.viewport, &bounds);
             }
-            // the renderer's environment is shared with the other views: use this view's for
-            // its own frame only
-            let dt = ui.input(|i| i.stable_dt).min(0.1);
-            let env = self.environment(dt);
-            let prev = renderer.environment().cloned();
-            renderer.set_environment(env);
-            let out = self.viewport.show(ui, renderer, &self.scene);
-            renderer.set_environment(prev);
-            if out.right_down {
-                // `VehicleForm.OnMouseMove`: right drag turns the light, or else the time of day
-                let d = ui.input(|i| i.pointer.delta());
-                if self.opts.control_light_dir {
-                    const SENSITIVITY: f32 = 0.005; // `CameraSensitivity`
-                    self.light_dir.0 += d.x * SENSITIVITY;
-                    self.light_dir.1 += d.y * SENSITIVITY;
-                } else if d != egui::Vec2::ZERO {
-                    // (dx - dy) / 30 hours
-                    let mins = self.opts.time_of_day as f32 + (d.x - d.y) * 2.0;
-                    self.opts.time_of_day = mins.round().rem_euclid(1440.0) as i32;
-                }
-            }
+            let out = self
+                .venv
+                .show(ui, &mut self.viewport, renderer, &self.scene);
             if !self.panel_visible {
                 let rect = out.rect;
                 egui::Area::new(egui::Id::unique("vehicles_show_tools"))
@@ -3370,7 +3185,7 @@ mod livery_tests {
     #[ignore = "needs the game"]
     fn environment_follows_time_of_day() {
         let Some(mgr) = manager() else { return };
-        let mut env = load_env(&mgr, true).unwrap();
+        let mut env = super::super::viewenv::load_env(&mgr, true).unwrap();
         println!("stars {}, moon {}", env.stars.is_some(), env.moon.is_some());
         assert!(env.stars.is_some());
         let mut sun_at = |mins: i32| {

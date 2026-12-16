@@ -119,6 +119,8 @@ pub struct ProjectWindow {
     sel: Sel,
     current: HashMap<ProjectFileKind, FileId>,
     clipboard: Option<ItemValue>,
+    /// The next scenario point is blank ("New Point (Blank)"), not a copy of the selection.
+    new_blank_point: bool,
     options: ProjectOptions,
     show_explorer: bool,
     tools: ToolState,
@@ -147,6 +149,7 @@ impl Default for ProjectWindow {
             sel: Sel::None,
             current: HashMap::new(),
             clipboard: None,
+            new_blank_point: false,
             options: ProjectOptions::default(),
             show_explorer: true,
             tools: ToolState::default(),
@@ -1639,21 +1642,19 @@ impl ProjectWindow {
                         }
                     }
                 });
-                ui.menu_button("Open", |ui| {
-                    if ui.button("Project...").clicked() {
-                        self.open_project_dialog(&ctx);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Files...").clicked() {
-                        self.open_files_dialog(&ctx, false);
-                        ui.close();
-                    }
-                    if ui.button("Folder...").clicked() {
-                        self.open_files_dialog(&ctx, true);
-                        ui.close();
-                    }
-                });
+                if ui.button("Open Project...").clicked() {
+                    self.open_project_dialog(&ctx);
+                    ui.close();
+                }
+                if ui.button("Open Files...").clicked() {
+                    self.open_files_dialog(&ctx, false);
+                    ui.close();
+                }
+                if ui.button("Open Folder...").clicked() {
+                    self.open_files_dialog(&ctx, true);
+                    ui.close();
+                }
+                ui.separator();
                 if ui
                     .add_enabled(self.has_project(), egui::Button::new("Close Project"))
                     .clicked()
@@ -1676,24 +1677,18 @@ impl ProjectWindow {
                     self.save_project(&ctx, true);
                     ui.close();
                 }
-                ui.separator();
                 let item_name = self
                     .selected_file()
                     .and_then(|f| self.project.as_ref()?.entry(f))
                     .map(|e| e.name.clone());
                 let has = item_name.is_some();
                 let n = item_name.unwrap_or_default();
-                if ui
-                    .add_enabled(has, egui::Button::new(format!("Save {n}")))
-                    .clicked()
-                {
+                // hidden, not greyed, without a current file (`SetCurrentSaveItem`)
+                if has && ui.button(format!("Save {n}")).clicked() {
                     self.save_item(&ctx, false);
                     ui.close();
                 }
-                if ui
-                    .add_enabled(has, egui::Button::new(format!("Save {n} As...")))
-                    .clicked()
-                {
+                if has && ui.button(format!("Save {n} As...")).clicked() {
                     self.save_item(&ctx, true);
                     ui.close();
                 }
@@ -1795,7 +1790,7 @@ impl ProjectWindow {
                 ui.menu_button("Theme", |ui| {
                     let mut pref = ui.ctx().options(|o| o.theme_preference);
                     let before = pref;
-                    ui.radio_value(&mut pref, egui::ThemePreference::System, "System");
+                    ui.radio_value(&mut pref, egui::ThemePreference::System, "Blue");
                     ui.radio_value(&mut pref, egui::ThemePreference::Light, "Light");
                     ui.radio_value(&mut pref, egui::ThemePreference::Dark, "Dark");
                     if pref != before {
@@ -1909,29 +1904,44 @@ impl ProjectWindow {
                     }
                     _ => None,
                 });
+                let sel_kind = self.selected_item().filter(|r| r.file == id);
+                let geom_sel = sel_kind.is_some_and(|r| match r.kind {
+                    ItemKind::BoundPoly { .. } | ItemKind::BoundVertex { .. } => true,
+                    ItemKind::Bounds => self
+                        .project
+                        .as_ref()
+                        .and_then(|p| get_item(p, r))
+                        .is_some_and(
+                            |v| matches!(v, ItemValue::Bounds(b) if b.geometry().is_some()),
+                        ),
+                    _ => false,
+                });
+                let point_sel = sel_kind.is_some_and(|r| r.kind == ItemKind::ScenarioPoint);
                 let has_mlo = mlo_arch.is_some_and(|a| {
                     self.project
                         .as_ref()
                         .and_then(|p| p.entry(id)?.data.ytyp()?.archetypes.get(a)?.mlo.as_ref())
                         .is_some()
                 });
-                let mut new = |ui: &mut egui::Ui, label: &str, k: Option<ItemKind>| match k {
+                let want: std::cell::Cell<Option<(ItemKind, bool)>> = std::cell::Cell::new(None);
+                let new = |ui: &mut egui::Ui, label: &str, k: Option<ItemKind>| match k {
                     Some(k) => {
                         if ui.button(label).clicked() {
-                            self.current.insert(kind, id);
-                            self.new_item(k);
+                            want.set(Some((k, false)));
                             ui.close();
                         }
                     }
                     None => {
                         ui.add_enabled(false, egui::Button::new(label))
-                            .on_disabled_hover_text("Not available yet");
+                            .on_disabled_hover_text("Not implemented");
                     }
                 };
                 match kind {
                     ProjectFileKind::Ymap => {
                         new(ui, "New Entity", Some(ItemKind::Entity));
                         new(ui, "New Car Generator", Some(ItemKind::CarGen));
+                        new(ui, "New Grass Batch", Some(ItemKind::GrassBatch));
+                        ui.separator();
                         new(ui, "New LOD Light", Some(ItemKind::LodLight));
                         new(ui, "New Box Occluder", Some(ItemKind::BoxOccluder));
                         new(ui, "New Occlude Model", Some(ItemKind::OccludeModel));
@@ -1940,48 +1950,96 @@ impl ProjectWindow {
                             "New Time Cycle Modifier",
                             Some(ItemKind::TimeCycleModifier),
                         );
-                        new(ui, "New Grass Batch", Some(ItemKind::GrassBatch));
                     }
                     ProjectFileKind::Ytyp => {
                         new(ui, "New Archetype", Some(ItemKind::Archetype));
+                        new(ui, "New Archetype from YDR...", None);
                         let a = mlo_arch.unwrap_or(0);
                         let k = |k: ItemKind| has_mlo.then_some(k);
-                        new(ui, "New Entity", k(ItemKind::MloEntity { archetype: a }));
-                        new(ui, "New Room", k(ItemKind::MloRoom { archetype: a }));
-                        new(ui, "New Portal", k(ItemKind::MloPortal { archetype: a }));
-                        new(
-                            ui,
-                            "New Entity Set",
-                            k(ItemKind::MloEntitySet { archetype: a }),
-                        );
+                        ui.add_enabled_ui(has_mlo, |ui| {
+                            ui.menu_button("Mlo", |ui| {
+                                new(ui, "New Entity", k(ItemKind::MloEntity { archetype: a }));
+                                new(ui, "New Room", k(ItemKind::MloRoom { archetype: a }));
+                                new(ui, "New Portal", k(ItemKind::MloPortal { archetype: a }));
+                                new(
+                                    ui,
+                                    "New Entity Set",
+                                    k(ItemKind::MloEntitySet { archetype: a }),
+                                );
+                            });
+                        });
                     }
                     ProjectFileKind::Ybn => {
-                        new(ui, "New Bounds", Some(ItemKind::Bounds));
-                        new(ui, "New Polygon", Some(ItemKind::BoundPoly { bounds: 0 }));
+                        ui.menu_button("New Bounds", |ui| {
+                            for l in [
+                                "Box", "Sphere", "Capsule", "Cylinder", "Disc", "Cloth", "Geometry",
+                            ] {
+                                new(ui, l, None);
+                            }
+                            new(ui, "Geometry BVH", Some(ItemKind::Bounds));
+                            new(ui, "Composite", None);
+                        });
+                        ui.add_enabled_ui(geom_sel, |ui| {
+                            ui.menu_button("New Polygon", |ui| {
+                                new(ui, "Triangle", Some(ItemKind::BoundPoly { bounds: 0 }));
+                                for l in ["Sphere", "Capsule", "Box", "Cylinder"] {
+                                    new(ui, l, None);
+                                }
+                            });
+                        });
                     }
                     ProjectFileKind::Ynd => new(ui, "New Node", Some(ItemKind::YndNode)),
                     ProjectFileKind::Ynv => {
                         new(ui, "New Polygon", Some(ItemKind::YnvPoly));
+                        ui.separator();
                         new(ui, "New Point", Some(ItemKind::YnvPoint));
                         new(ui, "New Portal", Some(ItemKind::YnvPortal));
                     }
                     ProjectFileKind::Trains => new(ui, "New Node", Some(ItemKind::TrainNode)),
                     ProjectFileKind::Scenario => {
-                        new(ui, "New Point", Some(ItemKind::ScenarioPoint));
-                        new(ui, "New Chain Node", Some(ItemKind::ScenarioNode));
-                        new(ui, "New Chain Edge", Some(ItemKind::ScenarioEdge));
-                        new(ui, "New Cluster", Some(ItemKind::ScenarioCluster));
+                        if ui.button("New Point (Blank)").clicked() {
+                            want.set(Some((ItemKind::ScenarioPoint, true)));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(point_sel, egui::Button::new("New Point (from Selected)"))
+                            .clicked()
+                        {
+                            want.set(Some((ItemKind::ScenarioPoint, false)));
+                            ui.close();
+                        }
                         new(ui, "New Entity Override", Some(ItemKind::ScenarioEntity));
+                        new(ui, "New Chain", Some(ItemKind::ScenarioNode));
+                        new(ui, "New Cluster", Some(ItemKind::ScenarioCluster));
+                        new(ui, "Import Chain...", None);
+                        ui.separator();
+                        new(ui, "New Chain Edge", Some(ItemKind::ScenarioEdge));
                     }
                     ProjectFileKind::AudioRel => {
-                        for (t, l) in editing::AUDIO_NEW_TYPES {
-                            if ui.button(l).clicked() {
-                                audio_new = Some((id, t));
+                        for want in [
+                            "New Ambient Rule",
+                            "New Static Emitter",
+                            "New Static Emitter List",
+                            "New Ambient Zone",
+                            "New Ambient Zone List",
+                            "New Interior",
+                            "New Interior Room",
+                        ] {
+                            if let Some((t, l)) =
+                                editing::AUDIO_NEW_TYPES.iter().find(|x| x.1 == want)
+                                && ui.button(*l).clicked()
+                            {
+                                audio_new = Some((id, *t));
                                 ui.close();
                             }
                         }
                     }
                     _ => {}
+                }
+                if let Some((k, blank)) = want.take() {
+                    self.current.insert(kind, id);
+                    self.new_blank_point = blank;
+                    self.new_item(k);
                 }
                 ui.separator();
                 ui.add_enabled(false, egui::Button::new("Add to Project"))
@@ -2017,7 +2075,7 @@ impl ProjectWindow {
             egui::Panel::left("project_explorer")
                 .resizable(true)
                 .default_size(280.0)
-                .size_range(120.0..=600.0)
+                .size_range(240.0..=600.0)
                 .show(ui, |ui| {
                     let Some(p) = &self.project else {
                         ui.weak("No project");

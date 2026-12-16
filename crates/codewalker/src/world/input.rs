@@ -277,7 +277,7 @@ impl Default for WorldInput {
     fn default() -> Self {
         Self {
             mouse_select: false,
-            show_toolbar: true,
+            show_toolbar: false,
             widget_dragging: false,
             controls_window: ControlsWindow::default(),
             markers: Markers::default(),

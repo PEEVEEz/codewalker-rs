@@ -293,12 +293,17 @@ pub fn scenario_entity_panel(
         row(ui, "Type Name:", |ui| {
             c |= string_edit(ui, "scen_entity_type", &mut e.entity_type)
         });
-        row(ui, "May Not Always Exist:", |ui| {
-            c |= ui.checkbox(&mut e.may_not_always_exist, "").changed()
-        });
-        row(ui, "Prevent Art Points:", |ui| {
+        row(ui, "", |ui| {
             c |= ui
-                .checkbox(&mut e.specifically_prevent_art_points, "")
+                .checkbox(&mut e.may_not_always_exist, "Entity May Not Always Exist")
+                .changed()
+        });
+        row(ui, "", |ui| {
+            c |= ui
+                .checkbox(
+                    &mut e.specifically_prevent_art_points,
+                    "Specifically Prevent Art Points",
+                )
                 .changed()
         });
         row(ui, "Points:", |ui| ui.label(e.points.len().to_string()));

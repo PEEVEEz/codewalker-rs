@@ -233,7 +233,7 @@ impl Default for PanelSettings {
             show_entities: true,
             show_timed_entities: true,
             timed_always: false,
-            collision_range: 6,
+            collision_range: 4,
             collision_layers: [true; 4],
             render_mode: 0,
             anisotropic: true,
@@ -299,6 +299,7 @@ pub struct PanelState {
     dynamic_lod: bool,
     ymaps_text: String,
     model_name: String,
+    confirm_reset: bool,
     last_fullscreen: bool,
     ymap_time_filter: bool,
     ymap_weather_filter: bool,
@@ -312,7 +313,7 @@ impl Default for PanelState {
     fn default() -> Self {
         Self {
             opts: PanelSettings::default(),
-            visible: true,
+            visible: false,
             tab: Tab::View,
             view_tab: ViewTab::World,
             options_tab: OptionsTab::General,
@@ -333,6 +334,7 @@ impl Default for PanelState {
             ymaps_text: DEFAULT_YMAPS.into(),
             model_name: "dt1_tc_dufo_core".into(),
             last_fullscreen: false,
+            confirm_reset: false,
             ymap_time_filter: true,
             ymap_weather_filter: true,
             detail_track: 5,
@@ -668,7 +670,7 @@ impl WorldView {
 
         egui::Panel::bottom("cw_tools_bottom")
             .show_separator_line(true)
-            .show(ui, |ui| self.bottom_controls(ui, settings, toasts));
+            .show(ui, |ui| self.bottom_controls(ui, toasts));
 
         // Both directions: rows wider than the panel scroll sideways. Content still lays out
         // at the panel width (stretching widgets and wrapping text), only fixed-width rows
@@ -684,17 +686,17 @@ impl WorldView {
                     Tab::View => self.view_tab(ui, settings, toasts),
                     Tab::Markers => self.markers_tab(ui, settings),
                     Tab::Selection => self.selection_tab(ui),
-                    Tab::Options => self.options_tab(ui, renderer, settings),
+                    Tab::Options => self.options_tab(ui, renderer, settings, toasts),
                 }
             });
     }
 
     // ------------------------------------------------------------------ below the tabs
 
-    fn bottom_controls(&mut self, ui: &mut Ui, settings: &mut Settings, toasts: &mut Toasts) {
+    fn bottom_controls(&mut self, ui: &mut Ui, toasts: &mut Toasts) {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut toasts.show_log, "Error console");
             ui.checkbox(&mut self.panel.opts.status_bar, "Status bar");
+            ui.checkbox(&mut toasts.show_log, "Error console");
         });
         let kb = super::keybindings::key_to_winforms(
             self.input
@@ -702,15 +704,6 @@ impl WorldView {
                 .get(super::keybindings::Binding::ToggleToolbar),
         );
         ui.checkbox(&mut self.input.show_toolbar, format!("Show Toolbar ({kb})"));
-        ui.horizontal(|ui| {
-            if ui.button("Save settings").clicked() {
-                settings.world_panel = self.panel.opts.clone();
-                match settings.save() {
-                    Ok(()) => toasts.info("settings saved"),
-                    Err(e) => toasts.error(format!("saving settings: {e}")),
-                }
-            }
-        });
         ui.horizontal(|ui| {
             if ui
                 .button("Reload shaders")
@@ -1074,6 +1067,7 @@ impl WorldView {
         ui: &mut Ui,
         renderer: Option<&cw_render::Renderer>,
         settings: &mut Settings,
+        toasts: &mut Toasts,
     ) {
         tab_strip(
             ui,
@@ -1086,14 +1080,14 @@ impl WorldView {
             ],
         );
         match self.panel.options_tab {
-            OptionsTab::General => self.options_general(ui, settings),
+            OptionsTab::General => self.options_general(ui, settings, toasts),
             OptionsTab::Render => self.options_render(ui, renderer, settings),
             OptionsTab::Helpers => self.options_helpers(ui),
             OptionsTab::Lighting => self.options_lighting(ui),
         }
     }
 
-    fn options_general(&mut self, ui: &mut Ui, settings: &mut Settings) {
+    fn options_general(&mut self, ui: &mut Ui, settings: &mut Settings, toasts: &mut Toasts) {
         let o = &mut self.panel.opts;
         ui.checkbox(&mut o.fullscreen, "Full screen (borderless window)");
         ui.checkbox(&mut o.show_entities, "Show entities");
@@ -1147,15 +1141,21 @@ impl WorldView {
                 .step_by(0.01)
                 .show_value(false),
         );
-        ui.horizontal(|ui| {
-            ui.label("Map view detail:");
-            ui.label(fmt_0_0_hash(c.map_view_detail));
+        let map_mode = ProjectionMode::from_name(&c.camera_mode) == Some(ProjectionMode::MapView);
+        ui.add_enabled_ui(map_mode, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Map view detail:");
+                ui.label(fmt_0_0_hash(c.map_view_detail));
+            });
+            ui.add(
+                egui::Slider::new(&mut c.map_view_detail, 0.2..=3.0)
+                    .step_by(0.1)
+                    .show_value(false),
+            );
         });
-        ui.add(
-            egui::Slider::new(&mut c.map_view_detail, 0.2..=3.0)
-                .step_by(0.1)
-                .show_value(false),
-        );
+        ui.add_space(10.0);
+        ui.checkbox(&mut c.save_position, "Save position on exit");
+        ui.checkbox(&mut c.save_time_of_day, "Save time of day on exit");
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.button("Controls...").clicked() {
@@ -1169,6 +1169,49 @@ impl WorldView {
                 self.panel.open_settings = true;
             }
         });
+        ui.horizontal(|ui| {
+            if ui.button("Reset settings").clicked() {
+                self.panel.confirm_reset = true;
+            }
+            if ui.button("Save settings").clicked() {
+                settings.world_panel = self.panel.opts.clone();
+                match settings.save() {
+                    Ok(()) => toasts.info("settings saved"),
+                    Err(e) => toasts.error(format!("saving settings: {e}")),
+                }
+            }
+        });
+        if self.panel.confirm_reset {
+            let mut answer = None;
+            egui::Window::new("Reset settings")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        "Are you sure you want to reset all settings to their default values?",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            if let Some(yes) = answer {
+                self.panel.confirm_reset = false;
+                if yes {
+                    self.panel.opts = PanelSettings::default();
+                    settings.controls = super::keybindings::ControlSettings::default();
+                    self.viewport
+                        .camera
+                        .set_projection(ProjectionMode::default());
+                    toasts.info("settings reset");
+                }
+            }
+        }
     }
 
     fn options_render(
@@ -1610,13 +1653,7 @@ mod tests {
         );
         assert_in_order(
             &t,
-            &[
-                "Error console",
-                "Status bar",
-                "Save settings",
-                "Reload shaders",
-                "Quit",
-            ],
+            &["Status bar", "Error console", "Reload shaders", "Quit"],
         );
         v.panel.view_tab = ViewTab::Ymaps;
         let t = panel_text(&mut v, &mut s);
@@ -1691,8 +1728,12 @@ mod tests {
                 "Perspective",
                 "Field of view:",
                 "Map view detail:",
+                "Save position on exit",
+                "Save time of day on exit",
                 "Controls...",
                 "Advanced...",
+                "Reset settings",
+                "Save settings",
             ],
         );
         v.panel.options_tab = OptionsTab::Render;
@@ -1822,7 +1863,7 @@ mod tests {
         assert!(d.show_entities && d.hd_textures && d.status_bar && d.wait_for_children);
         assert_eq!(
             (d.collision_range, d.bounds_range, d.time_speed),
-            (6, 100, 50)
+            (4, 100, 50)
         );
         assert_eq!((d.snap_grid_size, d.snap_angle), (10.0, 5.0));
         let mut s = Settings::default();

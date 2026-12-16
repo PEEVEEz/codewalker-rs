@@ -38,16 +38,6 @@ use glam::{Vec3, Vec4Swizzles};
 /// The four LODs in order.
 pub const LODS: [Lod; 4] = [Lod::High, Lod::Med, Lod::Low, Lod::VLow];
 
-/// Display name of a LOD.
-pub fn lod_name(l: Lod) -> &'static str {
-    match l {
-        Lod::High => "High",
-        Lod::Med => "Medium",
-        Lod::Low => "Low",
-        Lod::VLow => "Very low",
-    }
-}
-
 /// Common GTA V shader names, registered in the [`JenkIndex`] so shader hashes of loose files
 /// display as names (and the alpha heuristics can use them) even without the game loaded.
 const SHADER_NAMES: &[&str] = &[
@@ -421,6 +411,17 @@ pub fn alpha_mode_for(shader_name: &str, render_bucket: u8) -> AlphaMode {
     }
 }
 
+/// `true` for the geometries CodeWalker does not draw: `ped_hair_spiked` with `orderNumber.x > 0`
+/// (`disableRendering` in `RenderableGeometry.Init`).
+pub fn hair_shell_hidden(sh: &ShaderFx) -> bool {
+    // 100720695 = ped_hair_spiked.sps (the shader file name)
+    (sh.file_name.0 == 100720695 || sh.name_string().eq_ignore_ascii_case("ped_hair_spiked"))
+        && sh
+            .parameters_list
+            .vector(cw_core::MetaHash(1617153586))
+            .is_some_and(|v| v.x > 0.0)
+}
+
 /// Name of a shader (resolved through the [`JenkIndex`]).
 pub fn shader_name(sh: &ShaderFx) -> String {
     sh.name_string()
@@ -711,6 +712,7 @@ pub struct GeometryInfo {
     /// Alpha mode chosen.
     pub alpha: AlphaMode,
     /// Bounding box.
+    #[allow(dead_code)] // kept for diagnostics
     pub aabb: (Vec3, Vec3),
     /// Decode error.
     pub error: Option<String>,
@@ -734,6 +736,7 @@ pub struct ConvertedModel {
     /// Geometries.
     pub geometries: Vec<ConvertedGeometry>,
     /// Render mask.
+    #[allow(dead_code)] // kept for diagnostics
     pub render_mask: u8,
     /// Skeleton bone the model is bound to (`DrawableModel::bone_index`).
     pub bone_index: u8,
@@ -750,6 +753,7 @@ pub struct ConvertedDrawable {
     /// Bone lines (parent → child) in model space.
     pub skeleton_lines: Vec<(Vec3, Vec3)>,
     /// Bone count.
+    #[allow(dead_code)] // kept for diagnostics
     pub bone_count: usize,
     /// Bounding box.
     pub bbox: (Vec3, Vec3),
@@ -813,6 +817,9 @@ pub fn convert_geometry(
         }
         material = build_material(sh, tex, with_textures);
     }
+    // CodeWalker (`RenderableGeometry.Init`): the extra shells of `ped_hair_spiked` hair
+    // (`orderNumber` > 0) are not drawn; drawn without the game's fur pass they are solid sheets
+    let hidden = shader.is_some_and(hair_shell_hidden);
     let mut paint_uv1 = Vec::new();
     let mesh = match g.decode_mesh() {
         Ok(md) => {
@@ -827,7 +834,7 @@ pub fn convert_geometry(
             if !mi.blend_weights.is_empty() {
                 mi.bone_ids = g.bone_ids.clone();
             }
-            mi
+            if hidden { MeshInput::default() } else { mi }
         }
         Err(e) => {
             info.error = Some(e.to_string());

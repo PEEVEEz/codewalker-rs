@@ -25,7 +25,7 @@ struct Job<T> {
 impl<T> Default for Job<T> {
     fn default() -> Self {
         Self {
-            status: String::new(),
+            status: "Ready".into(),
             results: Vec::new(),
             running: false,
         }
@@ -46,12 +46,11 @@ pub enum SearchEvent {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
-    Archetypes,
     Entities,
+    Archetypes,
 }
 
 /// The "World Search" window.
-#[derive(Default)]
 pub struct SearchWindow {
     /// Window open.
     pub open: bool,
@@ -65,6 +64,24 @@ pub struct SearchWindow {
     arch_sel: Option<usize>,
     ent_sel: Option<usize>,
     message: String,
+}
+
+impl Default for SearchWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: Tab::default(),
+            arch_text: String::new(),
+            ent_text: String::new(),
+            loaded_only: true,
+            arch: Default::default(),
+            ent: Default::default(),
+            abort: Default::default(),
+            arch_sel: None,
+            ent_sel: None,
+            message: String::new(),
+        }
+    }
 }
 
 fn csv_escape(s: &str) -> String {
@@ -124,11 +141,18 @@ impl SearchWindow {
             j.running = true;
             j.status = "Searching...".into();
         }
+        self.abort.store(false, Ordering::Relaxed);
+        let abort = self.abort.clone();
         self.arch_sel = None;
         let cache = cache.clone();
         rayon::spawn(move || {
             let r = search_archetypes(&cache, &needle);
             let mut j = job.lock();
+            if abort.load(Ordering::Relaxed) {
+                j.status = "Search aborted!".into();
+                j.running = false;
+                return;
+            }
             j.status = format!("Search complete. {} archetypes found.", r.len());
             j.results = r;
             j.running = false;
@@ -218,8 +242,8 @@ impl SearchWindow {
             .constrain(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Archetypes, "Archetype Search");
                     ui.selectable_value(&mut self.tab, Tab::Entities, "Entity Search");
+                    ui.selectable_value(&mut self.tab, Tab::Archetypes, "Archetype Search");
                 });
                 ui.separator();
                 let Some(cache) = cache else {
@@ -252,7 +276,7 @@ impl SearchWindow {
         let running = self.arch.lock().running;
         let mut go = false;
         ui.horizontal(|ui| {
-            ui.label("Archetype name:");
+            ui.label("Search for:");
             let r = ui.add_enabled(
                 !running,
                 egui::TextEdit::singleline(&mut self.arch_text).desired_width(200.0),
@@ -265,6 +289,12 @@ impl SearchWindow {
                 .clicked()
             {
                 go = true;
+            }
+            if ui
+                .add_enabled(running, egui::Button::new("Abort"))
+                .clicked()
+            {
+                self.abort.store(true, Ordering::Relaxed);
             }
         });
         if go {
@@ -292,16 +322,14 @@ impl SearchWindow {
             );
         }
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        result_header(ui);
         egui::ScrollArea::vertical()
             .id_salt("arch_results")
             .max_height(260.0)
             .show_rows(ui, row_h, results.len(), |ui, range| {
                 for i in range {
                     let a = &results[i];
-                    let r = ui.selectable_label(
-                        self.arch_sel == Some(i),
-                        format!("{}   {}", a.name, a.ytyp),
-                    );
+                    let r = result_row(ui, self.arch_sel == Some(i), &a.name, &a.ytyp);
                     if r.clicked() {
                         self.arch_sel = Some(i);
                     }
@@ -335,7 +363,7 @@ impl SearchWindow {
         let running = self.ent.lock().running;
         let mut go = false;
         ui.horizontal(|ui| {
-            ui.label("Entity archetype name:");
+            ui.label("Search for:");
             let r = ui.add_enabled(
                 !running,
                 egui::TextEdit::singleline(&mut self.ent_text).desired_width(200.0),
@@ -345,7 +373,7 @@ impl SearchWindow {
             }
             ui.add_enabled(
                 !running,
-                egui::Checkbox::new(&mut self.loaded_only, "Loaded only"),
+                egui::Checkbox::new(&mut self.loaded_only, "Loaded files only"),
             );
             if ui
                 .add_enabled(!running, egui::Button::new("Search"))
@@ -387,7 +415,7 @@ impl SearchWindow {
             if ui
                 .add_enabled(
                     !running && !results.is_empty(),
-                    egui::Button::new("Set markers"),
+                    egui::Button::new("Set markers..."),
                 )
                 .clicked()
             {
@@ -399,16 +427,14 @@ impl SearchWindow {
             }
         });
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        result_header(ui);
         egui::ScrollArea::vertical()
             .id_salt("ent_results")
             .max_height(260.0)
             .show_rows(ui, row_h, results.len(), |ui, range| {
                 for i in range {
                     let e = &results[i];
-                    let r = ui.selectable_label(
-                        self.ent_sel == Some(i),
-                        format!("{}   {}", e.name, e.ymap),
-                    );
+                    let r = result_row(ui, self.ent_sel == Some(i), &e.name, &e.ymap);
                     if r.clicked() {
                         self.ent_sel = Some(i);
                     }
@@ -430,7 +456,7 @@ impl SearchWindow {
                 e.rotation.x, e.rotation.y, e.rotation.z, e.rotation.w
             ));
             ui.label(format!("Entity index: {}", e.index));
-            if ui.button("Go to").clicked() {
+            if ui.button("Go to entity").clicked() {
                 event = Some(goto_event(cache, e));
             }
         }
@@ -451,6 +477,35 @@ impl SearchWindow {
             Err(e) => format!("Export failed: {e}"),
         };
     }
+}
+
+/// Width of the "Name" column of the result lists.
+const NAME_COL: f32 = 200.0;
+
+/// The "Name" / "File" column headers of a result list (`ListView` columns).
+fn result_header(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_sized(
+            [NAME_COL, 18.0],
+            egui::Label::new(egui::RichText::new("Name").strong()),
+        );
+        ui.label(egui::RichText::new("File").strong());
+    });
+}
+
+/// One result row: the name in the first column, the file in the second.
+fn result_row(ui: &mut egui::Ui, selected: bool, name: &str, file: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let r = ui.add_sized(
+            [NAME_COL, 18.0],
+            egui::Button::selectable(selected, name).frame_when_inactive(false),
+        );
+        let f = ui.add(egui::Label::new(file).sense(egui::Sense::click()));
+        r.union(f)
+    })
+    .inner
 }
 
 fn goto_event(cache: &GameFileCache, e: &EntityResult) -> SearchEvent {

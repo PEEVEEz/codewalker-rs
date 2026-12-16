@@ -91,6 +91,13 @@ pub enum Op {
         /// File on disk.
         file: PathBuf,
     },
+    /// Replace an existing file with these bytes (a save from a viewer).
+    ReplaceData {
+        /// Path of the entry inside the top level archive.
+        inner: String,
+        /// New contents (resources with their RSC7 header).
+        data: Vec<u8>,
+    },
     /// Rewrite the archive without free space.
     Defragment,
 }
@@ -333,6 +340,10 @@ pub fn apply(
             w.replace_file(&inner, data).map_err(|e| e.to_string())?;
             format!("replaced {inner}")
         }
+        Op::ReplaceData { inner, data } => {
+            w.replace_file(&inner, data).map_err(|e| e.to_string())?;
+            format!("saved {inner}")
+        }
         Op::Defragment => {
             let before = std::fs::metadata(&target.physical)
                 .map(|m| m.len())
@@ -476,6 +487,30 @@ mod tests {
             None,
         )
         .unwrap();
+        // a save from a viewer replaces the bytes of an existing entry
+        apply(
+            &t,
+            Op::ReplaceData {
+                inner: "a\\b\\bye.txt".into(),
+                data: b"saved from a viewer".to_vec(),
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        let r = Arc::new(RpfFile::open(&p, "t.rpf").unwrap());
+        let i = r
+            .entries
+            .iter()
+            .position(|e| e.name_lower == "bye.txt")
+            .unwrap();
+        let e = EntryRef {
+            file: r.clone(),
+            index: i as u32,
+        };
+        assert_eq!(e.extract_file().unwrap(), b"saved from a viewer");
+        drop(e);
+        drop(r);
         apply(&t, Op::NewRpf("inner".into()), false, None).unwrap();
         apply(&t, Op::Delete(vec!["a\\b".into()]), false, None).unwrap();
         let r = RpfFile::open(&p, "t.rpf").unwrap();

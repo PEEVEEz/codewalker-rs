@@ -25,6 +25,7 @@ pub mod rel;
 pub mod text;
 pub mod texture;
 pub mod vehicles;
+pub mod viewenv;
 pub mod yld;
 pub mod ymap;
 
@@ -46,6 +47,8 @@ pub enum AppAction {
     OpenLoose(Vec<PathBuf>),
     /// Show the world view tab and teleport.
     ShowWorldAt(glam::Vec3),
+    /// Save new contents of an archive entry (explorer edit mode).
+    SaveEntry(cw_rpf::EntryRef, Vec<u8>),
 }
 
 /// What a viewer can use while drawing.
@@ -56,6 +59,8 @@ pub struct ViewCtx<'a> {
     pub toasts: &'a mut Toasts,
     /// Requests to the app.
     pub actions: &'a mut Vec<AppAction>,
+    /// The explorer is in edit mode (files may be saved in place).
+    pub edit_mode: bool,
 }
 
 /// Scroll a side panel in both directions. The content lays out at the panel width (stretching
@@ -131,7 +136,15 @@ pub fn build_for_file(
     Ok(match mode {
         ViewMode::Auto | ViewMode::Hex => Box::new(hex::HexViewer::new(&file)),
         ViewMode::Text => Box::new(text::TextViewer::from_file(&file)),
-        ViewMode::Xml => Box::new(text::TextViewer::xml(&file)?),
+        ViewMode::Xml => match text::TextViewer::xml(&file) {
+            Ok(v) => Box::new(v),
+            // CodeWalker opens these in its MetaForm; we cannot convert them to XML yet, so show the
+            // bytes instead of an error.
+            Err(_) if matches!(file.ext.as_str(), "yed" | "yfd" | "ypdb") => {
+                Box::new(hex::HexViewer::new(&file))
+            }
+            Err(e) => return Err(e),
+        },
         ViewMode::Texture => Box::new(texture::TextureViewer::new(&file)?),
         ViewMode::Model => Box::new(model::ModelViewer::new(&file, ocx)?),
         ViewMode::Gxt2 => Box::new(gxt2::Gxt2Viewer::new(&file)?),

@@ -354,10 +354,9 @@ impl WorldView {
         // ---- Select objects / Exit edit mode, with the selection modes; the button shows the
         // current mode's icon like CodeWalker's
         let select_tip = format!(
-            "Select objects / Exit edit mode ({}, {})\nSelection mode: {}",
+            "Select objects / Exit edit mode ({}, {})",
             key(Binding::ToggleMouseSelect),
-            key(Binding::ExitEditMode),
-            self.sel.mode.name()
+            key(Binding::ExitEditMode)
         );
         let on = self.input.mouse_select;
         if split_button(
@@ -415,9 +414,9 @@ impl WorldView {
         }
         let os = self.sel.widget.object_space;
         let (space_icon, space_tip) = if os {
-            (ph::CUBE, "Transform space: Object (click to toggle)")
+            (ph::CUBE, "Toggle transform space")
         } else {
-            (ph::GLOBE, "Transform space: World (click to toggle)")
+            (ph::GLOBE, "Toggle transform space")
         };
         if split_button(ui, true, tool_button(space_icon, false), space_tip, |ui| {
             if menu_item(ui, ph::CUBE, "Object space", os) {
@@ -444,10 +443,7 @@ impl WorldView {
             SnapMode::Ground | SnapMode::None => "Snap to Ground",
             m => m.label(),
         };
-        let snap_tip = format!(
-            "{snap_text} ({})",
-            if snap == SnapMode::None { "off" } else { "on" }
-        );
+        let snap_tip = snap_text.to_string();
         if split_button(
             ui,
             true,
@@ -589,14 +585,12 @@ impl WorldView {
                     self.panel.commands.push(ToolbarCommand::AddItem(mode));
                 });
         } else {
-            add.on_disabled_hover_text(format!(
-                "Add entity: not implemented yet for the {} selection mode",
-                mode.name()
-            ));
+            add.on_disabled_hover_text("Add");
         }
+        let delete_text = delete_tooltip(&self.sel);
         tip(
             ui.add_enabled(ps.has_item, tool_button(ph::TRASH, false)),
-            "Delete entity",
+            &delete_text,
         )
         .clicked()
         .then(|| self.panel.commands.push(ToolbarCommand::DeleteItem));
@@ -624,15 +618,12 @@ impl WorldView {
             ProjectionMode::MapView => "Map View",
             ProjectionMode::Orthographic => "Orthographic",
         };
-        let cam_tip = format!(
-            "Camera Mode: {} (click to toggle perspective / 2D map)",
-            name(cur)
-        );
+        let cam_tip = "Camera Mode";
         if split_button(
             ui,
             true,
             tool_button(camera_icon(cur), false),
-            &cam_tip,
+            cam_tip,
             |ui| {
                 for m in [
                     ProjectionMode::Perspective,
@@ -653,6 +644,30 @@ impl WorldView {
             set_projection(&mut self.viewport, settings);
         }
     }
+}
+
+/// Text of the Delete button for the selected items (`WorldForm.UpdateSelectionUI`).
+fn delete_tooltip(sel: &super::selection::SelectionState) -> String {
+    use super::selection::ItemRef;
+    let s = sel.selection();
+    if s.items.len() > 1 {
+        return "Delete multiple items".into();
+    }
+    match s.primary().map(|i| &i.item) {
+        Some(ItemRef::Entity { .. } | ItemRef::MloInstance { .. }) => "Delete entity",
+        Some(ItemRef::CarGen { .. }) => "Delete car generator",
+        Some(ItemRef::BoxOccluder { .. }) => "Delete Box Occluder",
+        Some(ItemRef::PathNode { .. }) => "Delete path node",
+        Some(ItemRef::TrainNode { .. }) => "Delete train track node",
+        Some(ItemRef::ScenarioPoint { .. } | ItemRef::ScenarioEntityPoint { .. }) => {
+            "Delete scenario point"
+        }
+        Some(ItemRef::CollisionVertex { .. }) => "Delete collision vertex",
+        Some(ItemRef::CollisionPoly { .. }) => "Delete collision poly",
+        Some(ItemRef::CollisionBounds { .. }) => "Delete collision bounds",
+        _ => "Delete",
+    }
+    .into()
 }
 
 fn set_projection(vp: &mut Viewport3d, settings: &crate::settings::Settings) {

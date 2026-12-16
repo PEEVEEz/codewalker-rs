@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use cw_core::{JenkIndex, joaat, joaat_lower};
+use cw_core::{JenkIndex, joaat};
 use cw_render::egui;
 
 use crate::game::{Game, GameStatus, Pending, reextract_keys};
@@ -75,42 +75,43 @@ impl ToolWindows {
     }
 }
 
-/// Hash generator state.
+/// Input encoding of the hash generator (`JenkHashInputEncoding`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum HashEncoding {
+    /// UTF-8 bytes (default).
+    #[default]
+    Utf8,
+    /// ASCII bytes; characters outside ASCII become `?` like .NET's `ASCIIEncoding`.
+    Ascii,
+}
+
+/// Hash generator state (`JenkGenForm`).
 #[derive(Default)]
 pub struct HashGen {
     /// Window open.
     pub open: bool,
     input: String,
-    lowercase: bool,
-    lookup: String,
+    encoding: HashEncoding,
 }
 
-/// joaat as (hex, unsigned, signed).
-pub fn hash_strings(text: &str, lowercase: bool) -> (String, u32, i32) {
-    let h = if lowercase {
-        joaat_lower(text)
-    } else {
-        joaat(text)
-    };
-    (format!("0x{h:08X}"), h, h as i32)
+/// `JenkHash.GenHash(text, encoding)`: joaat of the encoded bytes, never lowercased.
+pub fn hash_with_encoding(text: &str, enc: HashEncoding) -> u32 {
+    match enc {
+        HashEncoding::Utf8 => joaat(text),
+        HashEncoding::Ascii => {
+            let bytes: Vec<u8> = text
+                .chars()
+                .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+                .collect();
+            cw_core::joaat_bytes(&bytes)
+        }
+    }
 }
 
-/// Parse a hash given as hex (`0x...`), unsigned or signed decimal.
-pub fn parse_hash_input(s: &str) -> Option<u32> {
-    let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u32::from_str_radix(h, 16).ok();
-    }
-    if let Ok(v) = t.parse::<u32>() {
-        return Some(v);
-    }
-    if let Ok(v) = t.parse::<i32>() {
-        return Some(v as u32);
-    }
-    if t.len() == 8 {
-        return u32::from_str_radix(t, 16).ok();
-    }
-    None
+/// joaat as (hex, unsigned, signed); hex is `0x` + upper case hex without padding (`JenkHash.HashHex`).
+pub fn hash_strings(text: &str, enc: HashEncoding) -> (String, u32, i32) {
+    let h = hash_with_encoding(text, enc);
+    (format!("0x{h:X}"), h, h as i32)
 }
 
 impl HashGen {
@@ -120,59 +121,227 @@ impl HashGen {
             return;
         }
         let mut open = self.open;
-        egui::Window::new("Hash generator")
+        egui::Window::new("Jenkins Hash Generator")
             .open(&mut open)
             .default_width(420.0)
-            .min_size([260.0, 160.0])
+            .min_size([260.0, 140.0])
             .resizable(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::both()
                     .id_salt("hashgen_scroll")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label("Input text:");
-                        ui.text_edit_singleline(&mut self.input);
-                        ui.checkbox(
-                            &mut self.lowercase,
-                            "Lowercase (most game names are hashed lowercase)",
+                        ui.label("Input:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.input)
+                                .desired_width(f32::INFINITY),
                         );
-                        let (hex, u, i) = hash_strings(&self.input, self.lowercase);
-                        egui::Grid::new("hashes").num_columns(3).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.encoding, HashEncoding::Utf8, "UTF-8");
+                            ui.radio_value(&mut self.encoding, HashEncoding::Ascii, "ASCII");
+                        });
+                        let (hex, u, i) = hash_strings(&self.input, self.encoding);
+                        ui.label("Hash:");
+                        egui::Grid::new("hashes").num_columns(2).show(ui, |ui| {
                             for (label, v) in [
                                 ("Hex", hex),
-                                ("Unsigned", u.to_string()),
                                 ("Signed", i.to_string()),
+                                ("Unsigned", u.to_string()),
                             ] {
                                 ui.label(label);
-                                ui.monospace(&v);
-                                if ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(v);
-                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut v.as_str())
+                                        .desired_width(f32::INFINITY),
+                                );
                                 ui.end_row();
                             }
                         });
-                        ui.separator();
-                        ui.label("Reverse lookup (hex / decimal hash):");
-                        ui.text_edit_singleline(&mut self.lookup);
-                        match parse_hash_input(&self.lookup) {
-                            Some(h) => match JenkIndex::global().get(h) {
-                                Some(n) => {
-                                    ui.label(format!("0x{h:08X} = {n}"));
-                                }
-                                None => {
-                                    ui.label(format!(
-                                        "0x{h:08X}: not in the index ({} names known)",
-                                        JenkIndex::global().len()
-                                    ));
-                                }
-                            },
-                            None if !self.lookup.is_empty() => {
-                                ui.label("not a hash");
-                            }
-                            None => {}
-                        }
                     });
             });
+        self.open = open;
+    }
+}
+
+/// Jenkins hash lookup state (`JenkIndForm`).
+pub struct JenkInd {
+    /// Window open.
+    pub open: bool,
+    hash: String,
+    mode: HashInput,
+    touched: bool,
+    extra: std::collections::HashMap<u32, String>,
+    message: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashInput {
+    Hex,
+    Unsigned,
+    Signed,
+}
+
+impl Default for JenkInd {
+    fn default() -> Self {
+        Self {
+            open: false,
+            hash: String::new(),
+            mode: HashInput::Hex,
+            touched: false,
+            extra: Default::default(),
+            message: None,
+        }
+    }
+}
+
+/// `FindHash`: (status label text, match text) for the entered hash. `extra` holds the strings
+/// imported with "Load strings...".
+fn find_hash(
+    text: &str,
+    mode: HashInput,
+    extra: &std::collections::HashMap<u32, String>,
+) -> (String, String) {
+    let parsed = match mode {
+        // Convert.ToUInt32(s, 16) accepts an optional 0x prefix
+        HashInput::Hex => {
+            let t = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .unwrap_or(text);
+            u32::from_str_radix(t, 16).map_err(|_| "Invalid hex value!")
+        }
+        HashInput::Unsigned => text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Invalid unsigned int value!"),
+        HashInput::Signed => text
+            .trim()
+            .parse::<i32>()
+            .map(|v| v as u32)
+            .map_err(|_| "Invalid signed int value!"),
+    };
+    let hash = match parsed {
+        Ok(h) => h,
+        Err(e) => return (e.into(), String::new()),
+    };
+    let status = format!("{hash:08X}");
+    let str = JenkIndex::global().get(hash).filter(|s| !s.is_empty());
+    let ext = extra.get(&hash).filter(|s| !s.is_empty());
+    // GlobalText / StatsNames are not indexed by this app, so only the JenkIndex and the
+    // imported strings can match.
+    let m = if let Some(s) = str {
+        s
+    } else if let Some(e) = ext {
+        format!("Extra strings match:\r\n{e}")
+    } else {
+        "[No match found]".into()
+    };
+    (status, m)
+}
+
+impl JenkInd {
+    /// Draw the window.
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if !self.open {
+            return;
+        }
+        let mut open = self.open;
+        egui::Window::new("Jenkins Hash Lookup")
+            .open(&mut open)
+            .default_width(420.0)
+            .min_size([300.0, 220.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Hash:");
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut self.hash).desired_width(220.0))
+                        .changed()
+                    {
+                        self.touched = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let before = self.mode;
+                    ui.radio_value(&mut self.mode, HashInput::Hex, "Hex");
+                    ui.radio_value(&mut self.mode, HashInput::Unsigned, "Unsigned");
+                    ui.radio_value(&mut self.mode, HashInput::Signed, "Signed");
+                    if before != self.mode {
+                        self.touched = true;
+                    }
+                });
+                // the lookup follows every text / radio change, so recompute each frame
+                let (status, mut matched) = if !self.touched {
+                    ("-".to_string(), String::new())
+                } else {
+                    find_hash(&self.hash, self.mode, &self.extra)
+                };
+                ui.label("Text:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut matched)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(status);
+                ui.horizontal(|ui| {
+                    if ui.button("Load strings...").clicked()
+                        && let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Text files", &["txt"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                    {
+                        self.message = Some(match std::fs::read_to_string(&p) {
+                            Ok(txt) => {
+                                let lines: Vec<&str> = txt.split('\n').collect();
+                                for line in &lines {
+                                    let mut s = line.trim();
+                                    let b = s.as_bytes();
+                                    if b.len() > 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+                                        s = &s[1..s.len() - 1];
+                                    }
+                                    self.extra.insert(joaat(s), s.to_string());
+                                }
+                                format!("{} strings imported successfully.", lines.len())
+                            }
+                            Err(_) => "Error reading file.".into(),
+                        });
+                    }
+                    if ui.button("Save strings...").clicked()
+                        && let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Text files", &["txt"])
+                            .add_filter("All files", &["*"])
+                            .save_file()
+                    {
+                        let lines: Vec<String> = JenkIndex::global()
+                            .entries()
+                            .into_iter()
+                            .map(|(_, s)| s)
+                            .collect();
+                        let mut out = lines.join("\r\n");
+                        out.push_str("\r\n");
+                        self.message = Some(match std::fs::write(&p, out) {
+                            Ok(()) => format!("{} strings exported successfully.", lines.len()),
+                            Err(_) => "Error saving strings file.".into(),
+                        });
+                    }
+                });
+            });
+        let mut dismiss = false;
+        if let Some(m) = &self.message {
+            egui::Window::new("Jenkins Hash Lookup message")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(m);
+                    if ui.button("OK").clicked() {
+                        dismiss = true;
+                    }
+                });
+        }
+        if dismiss {
+            self.message = None;
+        }
         self.open = open;
     }
 }
@@ -520,13 +689,19 @@ mod tests {
 
     #[test]
     fn hash_parse_and_format() {
-        assert_eq!(parse_hash_input("0x0000000A"), Some(10));
-        assert_eq!(parse_hash_input("4294967295"), Some(u32::MAX));
-        assert_eq!(parse_hash_input("-1"), Some(u32::MAX));
-        assert_eq!(parse_hash_input("hello"), None);
-        let (hex, u, i) = hash_strings("ABC", true);
-        assert_eq!(u, joaat("abc"));
-        assert_eq!(hex, format!("0x{:08X}", joaat("abc")));
-        assert_eq!(i, joaat("abc") as i32);
+        let (hex, u, i) = hash_strings("ABC", HashEncoding::Utf8);
+        assert_eq!(u, joaat("ABC"));
+        assert_eq!(hex, format!("0x{:X}", joaat("ABC")));
+        assert_eq!(i, joaat("ABC") as i32);
+        // no zero padding
+        assert!(hash_strings("", HashEncoding::Utf8).0 == "0x0");
+        // ASCII turns non-ASCII characters into ?
+        assert_eq!(
+            hash_with_encoding("\u{e9}", HashEncoding::Ascii),
+            joaat("?")
+        );
+        let m = Default::default();
+        assert_eq!(find_hash("zz", HashInput::Hex, &m).0, "Invalid hex value!");
+        assert_eq!(find_hash("-1", HashInput::Signed, &m).0, "FFFFFFFF");
     }
 }

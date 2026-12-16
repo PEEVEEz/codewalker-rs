@@ -378,8 +378,9 @@ impl ProjectWindow {
             }
             ItemKind::ScenarioPoint => {
                 // copy the selected point like ScenarioRegion.AddNode(copy)
+                let blank = std::mem::take(&mut self.new_blank_point);
                 let mut pt = match sel.and_then(|s| get_item(p, s)) {
-                    Some(ItemValue::ScenarioPoint(c)) => *c,
+                    Some(ItemValue::ScenarioPoint(c)) if !blank => *c,
                     _ => YmtScenarioPoint::new_at(pos),
                 };
                 pt.position = pos;

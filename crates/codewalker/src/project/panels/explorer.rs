@@ -5,6 +5,12 @@ use cw_render::egui;
 
 use crate::project::Sel;
 use crate::project::cwproj::ProjectFileKind;
+use cw_formats::rel::RelDatFileType;
+use cw_formats::rel_dat151::{
+    DAT151_AMBIENT_RULE, DAT151_AMBIENT_ZONE, DAT151_AMBIENT_ZONE_LIST, DAT151_INTERIOR_ROOM,
+    DAT151_INTERIOR_SETTINGS, DAT151_STATIC_EMITTER, DAT151_STATIC_EMITTER_LIST,
+};
+
 use crate::project::items::{ItemKind, ItemRef, item_count, item_label};
 use crate::project::model::{FileData, FileId, Project, ProjectEntry};
 
@@ -77,6 +83,43 @@ fn item_list(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn index_list(
+    ui: &mut egui::Ui,
+    p: &Project,
+    file: FileId,
+    kind: ItemKind,
+    title: &str,
+    indices: &[usize],
+    cur: &Sel,
+    out: &mut ExplorerOut,
+) {
+    if indices.is_empty() {
+        return;
+    }
+    let id = ui.scope_id().with(("ilist", file, title));
+    egui::CollapsingHeader::new(format!("{title} ({})", indices.len()))
+        .id_salt(id)
+        .show(ui, |ui| {
+            let row_h = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("scroll"))
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, indices.len(), |ui, range| {
+                    for i in range {
+                        let r = ItemRef {
+                            file,
+                            kind,
+                            index: indices[i],
+                        };
+                        let selected = *cur == Sel::Item(r);
+                        node(ui, item_label(p, r), selected, Sel::Item(r), out);
+                    }
+                });
+        });
+}
+
 fn file_children(
     ui: &mut egui::Ui,
     p: &Project,
@@ -89,10 +132,10 @@ fn file_children(
         FileData::Ymap(_) => {
             item_list(ui, p, f, ItemKind::Entity, "Entities", cur, out);
             item_list(ui, p, f, ItemKind::CarGen, "Car Generators", cur, out);
-            item_list(ui, p, f, ItemKind::GrassBatch, "Grass Batches", cur, out);
             item_list(ui, p, f, ItemKind::LodLight, "LOD Lights", cur, out);
             item_list(ui, p, f, ItemKind::BoxOccluder, "Box Occluders", cur, out);
             item_list(ui, p, f, ItemKind::OccludeModel, "Occlude Models", cur, out);
+            item_list(ui, p, f, ItemKind::GrassBatch, "Grass Batches", cur, out);
             item_list(
                 ui,
                 p,
@@ -191,7 +234,42 @@ fn file_children(
                 out,
             );
         }
-        FileData::AudioRel(_) => item_list(ui, p, f, ItemKind::AudioItem, "Items", cur, out),
+        FileData::AudioRel(rel) => {
+            if rel.rel_type != RelDatFileType::Dat151 {
+                item_list(ui, p, f, ItemKind::AudioItem, "Items", cur, out);
+                return;
+            }
+            // `ProjectExplorerPanel.LoadAudioFileTreeNodes`: grouped by type
+            let groups: [(&str, &[u8]); 7] = [
+                ("Ambient Zones", &[DAT151_AMBIENT_ZONE]),
+                ("Ambient Rules", &[DAT151_AMBIENT_RULE]),
+                ("Static Emitters", &[DAT151_STATIC_EMITTER]),
+                ("Ambient Zone Lists", &[DAT151_AMBIENT_ZONE_LIST]),
+                ("Static Emitter Lists", &[DAT151_STATIC_EMITTER_LIST]),
+                ("Interiors", &[DAT151_INTERIOR_SETTINGS]),
+                ("Interior Rooms", &[DAT151_INTERIOR_ROOM]),
+            ];
+            let known: Vec<u8> = groups.iter().flat_map(|g| g.1.iter().copied()).collect();
+            for (title, ids) in groups {
+                let idx: Vec<usize> = (0..rel.datas.len())
+                    .filter(|&i| ids.contains(&rel.datas[i].type_id))
+                    .collect();
+                index_list(ui, p, f, ItemKind::AudioItem, title, &idx, cur, out);
+            }
+            let other: Vec<usize> = (0..rel.datas.len())
+                .filter(|&i| !known.contains(&rel.datas[i].type_id))
+                .collect();
+            index_list(
+                ui,
+                p,
+                f,
+                ItemKind::AudioItem,
+                "Other Items",
+                &other,
+                cur,
+                out,
+            );
+        }
         FileData::Ybn(_) => {
             let n = item_count(p, f, ItemKind::Bounds);
             for bi in 0..n {

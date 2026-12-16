@@ -753,7 +753,7 @@ impl CutsceneViewer {
             cam_pose: None,
             show_objects: true,
             audio_on: true,
-            volume: 1.0,
+            volume: 0.5,
             audio_run: None,
         }
     }
@@ -1014,6 +1014,7 @@ impl CutsceneViewer {
                 .collect();
             egui::ScrollArea::vertical()
                 .id_salt("cutlist")
+                .auto_shrink([false, true])
                 .max_height(200.0)
                 .show_rows(ui, 18.0, shown.len(), |ui, range| {
                     for i in &shown[range] {
@@ -1055,60 +1056,67 @@ impl CutsceneViewer {
         let mut sel = None;
         // the whole left panel scrolls (`panel_scroll` in `ui`), so no scroll area of its own
         ui.scope(|ui| {
-            egui::CollapsingHeader::new(format!("Objects ({})", cs.objects.len()))
+            egui::CollapsingHeader::new(cs.cut.name.clone())
                 .default_open(true)
                 .show(ui, |ui| {
-                    for (i, so) in cs.objects.iter().enumerate() {
-                        let on = self.frame.enabled.contains(&so.obj.object_id);
-                        let mut t = egui::RichText::new(so.obj.label());
-                        if so.error.is_some() {
-                            t = t.color(egui::Color32::LIGHT_RED);
-                        } else if on {
-                            t = t.color(egui::Color32::LIGHT_GREEN);
-                        }
-                        let r = ui.selectable_label(self.selected_obj == Some(i), t);
-                        if r.clicked() {
-                            sel = Some(i);
-                        }
-                        if let Some(e) = &so.error {
-                            r.on_hover_text(e);
-                        } else if has_clip(cs, so, self.time) {
-                            r.on_hover_text("animated by the current cut");
-                        }
-                    }
-                });
-            egui::CollapsingHeader::new(format!("Events ({})", cf.events.len())).show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("evts")
-                    .max_height(300.0)
-                    .show_rows(ui, 18.0, cf.events.len(), |ui, range| {
-                        for e in &cf.events[range] {
-                            let extra =
-                                e.object_id.map(|o| format!(" obj {o}")).unwrap_or_default();
-                            if ui
-                                .selectable_label(false, format!("{}{extra}", e.label()))
-                                .clicked()
-                            {
-                                seek = Some(e.time);
-                            }
-                        }
-                    });
-            });
-            egui::CollapsingHeader::new(format!("Load events ({})", cf.load_events.len())).show(
-                ui,
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("levts")
-                        .max_height(200.0)
-                        .show_rows(ui, 18.0, cf.load_events.len(), |ui, range| {
-                            for e in &cf.load_events[range] {
-                                let extra =
-                                    e.object_id.map(|o| format!(" obj {o}")).unwrap_or_default();
-                                ui.label(format!("{}{extra}", e.label()));
+                    egui::CollapsingHeader::new("Objects")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (i, so) in cs.objects.iter().enumerate() {
+                                let on = self.frame.enabled.contains(&so.obj.object_id);
+                                let mut t = egui::RichText::new(so.obj.label());
+                                if so.error.is_some() {
+                                    t = t.color(egui::Color32::LIGHT_RED);
+                                } else if on {
+                                    t = t.color(egui::Color32::LIGHT_GREEN);
+                                }
+                                let r = ui.selectable_label(self.selected_obj == Some(i), t);
+                                if r.clicked() {
+                                    sel = Some(i);
+                                }
+                                if let Some(e) = &so.error {
+                                    r.on_hover_text(e);
+                                } else if has_clip(cs, so, self.time) {
+                                    r.on_hover_text("animated by the current cut");
+                                }
                             }
                         });
-                },
-            );
+                    egui::CollapsingHeader::new("Events").show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("evts")
+                            .auto_shrink([false, true])
+                            .max_height(300.0)
+                            .show_rows(ui, 18.0, cf.events.len(), |ui, range| {
+                                for e in &cf.events[range] {
+                                    let extra = e
+                                        .object_id
+                                        .map(|o| format!(" obj {o}"))
+                                        .unwrap_or_default();
+                                    if ui
+                                        .selectable_label(false, format!("{}{extra}", e.label()))
+                                        .clicked()
+                                    {
+                                        seek = Some(e.time);
+                                    }
+                                }
+                            });
+                    });
+                    egui::CollapsingHeader::new("Load Events").show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("levts")
+                            .auto_shrink([false, true])
+                            .max_height(200.0)
+                            .show_rows(ui, 18.0, cf.load_events.len(), |ui, range| {
+                                for e in &cf.load_events[range] {
+                                    let extra = e
+                                        .object_id
+                                        .map(|o| format!(" obj {o}"))
+                                        .unwrap_or_default();
+                                    ui.label(format!("{}{extra}", e.label()));
+                                }
+                            });
+                    });
+                });
             if let Some(i) = self.selected_obj.and_then(|i| cs.objects.get(i)) {
                 ui.separator();
                 let o = &i.obj;
@@ -1160,29 +1168,19 @@ impl CutsceneViewer {
         let mut audio_stop = false;
         super::toolbar_scroll(ui, "cut_timeline_toolbar", |ui| {
             ui.horizontal(|ui| {
+                // `PlayStopButton`: stops playback and audio but keeps the current time
                 if ui
-                    .button(if self.playing { "Pause" } else { "Play" })
+                    .button(if self.playing { "Stop" } else { "Play" })
                     .clicked()
                 {
                     self.playing = !self.playing;
                     self.last_update = None;
                 }
-                if ui.button("Stop").clicked() {
-                    self.playing = false;
-                    self.time = 0.0;
-                }
                 ui.label(format!("{:.2} / {:.2}", self.time, dur));
                 ui.checkbox(&mut self.animate_camera, "Animate camera");
                 ui.checkbox(&mut self.subtitles, "Subtitles");
-                ui.checkbox(&mut self.show_objects, "Models");
-                let has_audio = cs.audio.values().any(|a| a.is_ok());
-                ui.add_enabled_ui(has_audio, |ui| {
-                    if ui
-                        .checkbox(&mut self.audio_on, "Audio")
-                        .on_disabled_hover_text("This cutscene has no soundtrack.")
-                        .changed()
-                        && !self.audio_on
-                    {
+                {
+                    if ui.checkbox(&mut self.audio_on, "Audio").changed() && !self.audio_on {
                         audio_stop = true;
                     }
                     if ui
@@ -1196,7 +1194,9 @@ impl CutsceneViewer {
                     {
                         engine().set_volume(self.volume);
                     }
-                });
+                }
+                // not a CodeWalker control: hides the model objects
+                ui.checkbox(&mut self.show_objects, "Models");
             })
         });
 
@@ -1262,8 +1262,8 @@ impl CutsceneViewer {
 impl Viewer for CutsceneViewer {
     fn title(&self) -> String {
         match &self.cs {
-            Some(c) => format!("Cutscene: {}", c.cut.name),
-            None => "Cutscene viewer".into(),
+            Some(_) => "Cutscene Viewer".into(),
+            None => "Cutscene Viewer".into(),
         }
     }
 

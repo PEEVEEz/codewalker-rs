@@ -9,7 +9,7 @@ use cw_rpf::EntryRef;
 
 use super::{ListItem, Target};
 use crate::export::{collect_textures, export_obj, export_textures, to_xml};
-use crate::filetype::{FileSource, ViewMode, extension, file_type, stem};
+use crate::filetype::{FileSource, ViewMode, extension, stem};
 use crate::game::Pending;
 use crate::toasts::Toasts;
 use crate::viewers::AppAction;
@@ -31,6 +31,8 @@ pub enum MenuAction {
     ExtractRaw,
     /// Extract decompressed data.
     ExtractUncompressed,
+    /// Extract every file of the current folder (flat, `ExploreForm.ExtractAll`).
+    ExtractAll,
     /// Export Meta / PSO / RBF as XML.
     ExportXml,
     /// Export textures as DDS.
@@ -42,88 +44,18 @@ pub enum MenuAction {
     /// Convert legacy resources to the Gen9 (Enhanced) formats (`Gen9Converter`), saving the
     /// converted copies outside the archives.
     ConvertGen9,
-    /// Copy the full path.
-    CopyPath,
     /// Copy the name hashes.
     CopyHash,
     /// Show the folder of a search result.
     GoToFolder,
 }
 
-fn textures_ext(ext: &str) -> bool {
+pub(super) fn textures_ext(ext: &str) -> bool {
     matches!(ext, "ytd" | "ydr" | "ydd" | "yft" | "dds")
 }
 
-fn model_ext(ext: &str) -> bool {
+pub(super) fn model_ext(ext: &str) -> bool {
     matches!(ext, "ydr" | "ydd" | "yft")
-}
-
-/// Draw the context menu for the selected rows; returns the chosen action.
-pub fn context_menu(ui: &mut egui::Ui, items: &[ListItem], sel: &[usize]) -> Option<MenuAction> {
-    let mut out = None;
-    let first = sel.first().and_then(|&i| items.get(i))?;
-    let single = sel.len() == 1;
-    let is_file = matches!(first.target, Target::File(_));
-    let ext = extension(&first.name);
-    let ft = file_type(&first.name);
-    let mut b = |ui: &mut egui::Ui, enabled: bool, label: &str, a: MenuAction| {
-        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-            out = Some(a);
-        }
-    };
-    if !is_file {
-        b(ui, single, "Open", MenuAction::Open);
-    } else {
-        b(ui, single, "View", MenuAction::View);
-        b(ui, single, "View hex", MenuAction::ViewHex);
-        b(ui, single, "View as text", MenuAction::ViewText);
-        if ft.xml {
-            b(ui, single, "View XML", MenuAction::ViewXml);
-        }
-    }
-    ui.separator();
-    let any_files = sel.iter().any(|&i| {
-        items
-            .get(i)
-            .is_some_and(|it| matches!(it.target, Target::File(_) | Target::Dir(_)))
-    });
-    b(ui, any_files, "Extract...", MenuAction::ExtractRaw);
-    b(
-        ui,
-        any_files,
-        "Extract uncompressed...",
-        MenuAction::ExtractUncompressed,
-    );
-    if is_file && ft.xml {
-        b(ui, single, "Export XML...", MenuAction::ExportXml);
-    }
-    if is_file && textures_ext(&ext) {
-        b(
-            ui,
-            single,
-            "Export textures as DDS...",
-            MenuAction::ExportDds,
-        );
-        b(
-            ui,
-            single,
-            "Export textures as PNG...",
-            MenuAction::ExportPng,
-        );
-    }
-    if is_file && model_ext(&ext) {
-        b(ui, single, "Export model (OBJ)...", MenuAction::ExportObj);
-    }
-    if is_file && matches!(ext.as_str(), "ytd" | "ydr" | "ydd" | "yft") {
-        b(ui, true, "Convert to Gen9...", MenuAction::ConvertGen9);
-    }
-    ui.separator();
-    b(ui, true, "Copy path", MenuAction::CopyPath);
-    b(ui, true, "Copy name hash", MenuAction::CopyHash);
-    if single && matches!(first.target, Target::File(_) | Target::Dir(_)) {
-        b(ui, true, "Go to folder", MenuAction::GoToFolder);
-    }
-    out
 }
 
 /// Files below a directory with their relative paths.
@@ -169,16 +101,6 @@ pub fn run(
         MenuAction::ViewHex => open(actions, ViewMode::Hex),
         MenuAction::ViewText => open(actions, ViewMode::Text),
         MenuAction::ViewXml => open(actions, ViewMode::Xml),
-        MenuAction::CopyPath => {
-            let text = items
-                .iter()
-                .map(|i| i.path.clone())
-                .collect::<Vec<_>>()
-                .join("\n");
-            ctx.copy_text(text);
-            toasts.info("path copied");
-            None
-        }
         MenuAction::CopyHash => {
             let text = items
                 .iter()
@@ -198,10 +120,12 @@ pub fn run(
             toasts.info("hash copied");
             None
         }
-        MenuAction::ExtractRaw | MenuAction::ExtractUncompressed => {
-            let raw = a == MenuAction::ExtractRaw;
+        MenuAction::ExtractRaw | MenuAction::ExtractUncompressed | MenuAction::ExtractAll => {
+            let all = a == MenuAction::ExtractAll;
+            let raw = a != MenuAction::ExtractUncompressed;
             let items = items.to_vec();
-            if items.len() == 1
+            if !all
+                && items.len() == 1
                 && let Target::File(e) = &first.target
             {
                 let e = e.clone();
@@ -223,6 +147,7 @@ pub fn run(
                 for it in &items {
                     match &it.target {
                         Target::File(e) => files.push((e.clone(), PathBuf::from(&it.name))),
+                        _ if all => {}
                         Target::Dir(e) => collect_files(e, Path::new(&it.name), &mut files),
                         _ => log::warn!("skipping {} (archives are not extracted)", it.name),
                     }

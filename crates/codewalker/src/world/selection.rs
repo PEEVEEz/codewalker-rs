@@ -2978,6 +2978,11 @@ pub struct FrameInput<'a> {
 }
 
 impl SelectionState {
+    /// Name of the hovered item (the status bar shows it, CodeWalker `MousedLabel`).
+    pub fn hover_name(&self) -> Option<&str> {
+        self.hover_desc.as_ref().map(|h| h.name.as_str())
+    }
+
     /// The current selection (for the project window).
     pub fn selection(&self) -> &Selection {
         &self.sel

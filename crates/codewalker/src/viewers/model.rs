@@ -1,11 +1,15 @@
-//! Model viewer (`ModelForm`) for YDR / YDD / YFT / YBN: orbit camera, drawable list, LOD
-//! selector, model / geometry tree with visibility toggles, shader and texture names, and view
-//! options (wireframe, textures, vertex colours, shading, collision, skeleton, bounding boxes,
-//! grid).
+//! Model viewer (`ModelForm`) for YDR / YDD / YFT / YBN: orbit camera and a tools panel with
+//! CodeWalker's toolbar (Material / Texture / Light editors, widget modes, Save) and tabs: Models
+//! (every model of every detail level with a check box, only the high detail ones checked),
+//! Materials (the textures of every geometry), Details and Options (render, lighting with
+//! skydome / HDR / shadows / time of day, helpers).
+//!
+//! A fragment draws like `Renderer.RenderFragment`: the main drawable plus the physics children
+//! at their frag transforms, wheels included; the drawable array is listed unchecked.
 //!
 //! Textures come from the embedded dictionary, a same-named YTD next to the file on disk, and
-//! (with the game loaded) same-named YTDs in the archives (`name`, `name` without `_hi`,
-//! `name+hi`), found with `RpfManager::entries_by_short_name_hash`.
+//! (with the game loaded) the YTD of the model (`name`, `name` without `_hi`, `name+hi`) and
+//! its texture dictionary parents (gtxd and vehicles.meta; `vehshare` for fragments).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,10 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cw_core::{JenkIndex, joaat_lower};
 use cw_render::{
-    Aabb, CameraMode, Instance, LineVertex, ModelId, ModelInput, Renderer, Scene, Shading,
-    Viewport3d, ViewportOutput, egui,
+    Aabb, CameraMode, Instance, LineVertex, ModelId, ModelInput, Renderer, Scene, Viewport3d,
+    ViewportOutput, egui,
 };
 use cw_resource::drawable::{LightAttributes, Skeleton};
+use cw_resource::frag::FragDrawableSource;
 use cw_resource::pose::SkeletonPose;
 use cw_resource::shader::{ShaderFx, ShaderParamValue};
 use cw_resource::texture::TextureDictionary;
@@ -24,10 +29,11 @@ use cw_rpf::RpfManager;
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use super::anim::{AnimPlayer, GamePicker};
+use super::viewenv::ViewEnv;
 use super::{OpenCtx, Pending, ViewCtx, Viewer, poll_save};
 use crate::convert::{
     ConvertedDrawable, LODS, ModelFile, TextureCtx, TextureSet, build_material, collision_colour,
-    convert_drawable, lod_name,
+    convert_drawable,
 };
 use crate::filetype::{FileSource, LoadedFile, ViewMode};
 use crate::world::widget::{TransformWidget, WidgetChange, WidgetMode, WidgetView};
@@ -40,6 +46,17 @@ pub struct ModelData {
     /// The texture dictionaries (kept to rebuild materials after parameter edits).
     texset: Arc<TextureSet>,
     collision: Vec<[Vec3; 3]>,
+    /// Fixed placement per drawable: fragment -> view transform and per LOD and model
+    /// transforms (physics children of a fragment). `None`: placed by the skeleton pose.
+    place: Vec<Option<(Mat4, [Vec<Mat4>; 4])>>,
+    /// Tree prefix per drawable (`<group> - ` for fragment children and array drawables).
+    prefix: Vec<String>,
+    /// Drawables checked in the Models tree at start.
+    default_on: Vec<bool>,
+    /// Embedded texture sizes by name hash (Textures tree).
+    embedded: std::collections::HashMap<u32, (u16, u16)>,
+    /// Rows of the Details tab.
+    details: Vec<(String, String)>,
     texture_summary: String,
     missing_textures: Vec<String>,
 }
@@ -67,15 +84,16 @@ pub struct ModelViewer {
     data: ModelData,
     gpu: Vec<DrawableGpu>,
     selected: usize,
-    show_all: bool,
+    /// Drawables checked in the Models tree.
+    checked: Vec<bool>,
     lod: usize,
+    venv: ViewEnv,
+    tab: Tab,
+    panel_visible: bool,
+    errors: Vec<String>,
     viewport: Viewport3d,
     scene: Scene,
     framed: bool,
-    show_collision: bool,
-    show_skeleton: bool,
-    show_bboxes: bool,
-    show_geometry: bool,
     extra_ytds: Vec<PathBuf>,
     rebuild: Option<Pending<ModelData>>,
     ocx: OpenCtx,
@@ -104,30 +122,59 @@ pub struct ModelViewer {
     widget_bone: Option<Mat4>,
     /// Height of the 3D view in points (for the widget size), from the last frame.
     view_height: f32,
-    control_light_dir: bool,
-    sun_angles: (f32, f32),
+    /// Geometries drawn in the last frame (status bar).
+    drawn: usize,
 }
 
-fn load_ytd_entry(mgr: &RpfManager, short_name: &str) -> Option<(u32, TextureDictionary)> {
-    let h = joaat_lower(short_name);
-    let e = mgr.entries_by_short_name_hash(h).into_iter().find(|e| {
-        e.entry().extension().eq_ignore_ascii_case("ytd")
-            || e.name().to_ascii_lowercase().ends_with(".ytd")
-    })?;
-    let r = e.extract_resource().ok()?;
-    match TextureDictionary::from_resource(&r) {
-        Ok(d) => Some((joaat_lower(e.path()), d)),
-        Err(err) => {
-            log::warn!("{}: {err}", e.path());
-            None
-        }
-    }
+/// The tabs of the tools panel (`ModelForm.ToolsTabControl`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Models,
+    Materials,
+    Details,
+    Options,
 }
+
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Models, "Models"),
+    (Tab::Materials, "Materials"),
+    (Tab::Details, "Details"),
+    (Tab::Options, "Options"),
+];
+
+/// `AddDrawableModelsTreeNodes` prefixes.
+const LOD_NAMES: [&str; 4] = [
+    "High Detail",
+    "Medium Detail",
+    "Low Detail",
+    "Very Low Detail",
+];
 
 fn load_ytd_disk(p: &std::path::Path) -> Result<TextureDictionary, String> {
     let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let r = cw_rpf::parse_rsc7(&bytes).map_err(|e| format!("{}: {e}", p.display()))?;
     TextureDictionary::from_resource(&r).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// The cloth dictionary of a drawable dictionary: `<name>.yld`, the one in the same folder
+/// when there are several (a ped's `<ped>.yld` holds the cloths of its component drawables).
+fn ydd_cloths(
+    mgr: &RpfManager,
+    file: &LoadedFile,
+    stem: &str,
+) -> Option<cw_formats::yld::ClothDictionary> {
+    let dir = |p: &str| p.rsplit_once(['\\', '/']).map(|x| x.0.to_ascii_lowercase());
+    let all = super::gamedata::entries_named(mgr, &format!("{stem}.yld"));
+    let here = match &file.source {
+        FileSource::Entry(e) => dir(e.path()),
+        FileSource::Disk(_) => None,
+    };
+    let e = all
+        .iter()
+        .find(|c| here.is_some() && dir(c.path()) == here)
+        .cloned()
+        .or_else(|| super::gamedata::pick_best(mgr, all))?;
+    cw_formats::yld::ClothDictionary::from_resource(&e.extract_resource().ok()?).ok()
 }
 
 /// Build the viewer data for a model file (blocking).
@@ -165,13 +212,25 @@ pub fn build_model_data(
         }
     }
     if let Some(mgr) = &ocx.manager {
+        // `Renderer.RenderDrawable`: the texture dictionary of the model, then its parents
+        // (`TryGetParentYtdHash`: gtxd and vehicles.meta); fragments also get `vehshare`
+        let base = stem.strip_suffix("_hi").unwrap_or(&stem).to_string();
         let mut cands = vec![stem.clone()];
-        if let Some(s) = stem.strip_suffix("_hi") {
-            cands.push(s.to_string());
+        for c in [base.clone(), format!("{stem}+hi"), format!("{base}+hi")] {
+            if !cands.contains(&c) {
+                cands.push(c);
+            }
         }
-        cands.push(format!("{stem}+hi"));
+        for c in super::gamedata::txd_chain(mgr, &base).into_iter().skip(1) {
+            if !cands.contains(&c) {
+                cands.push(c);
+            }
+        }
+        if file.ext == "yft" && !cands.iter().any(|c| c == "vehshare") {
+            cands.push("vehshare".into());
+        }
         for c in cands {
-            if let Some((h, d)) = load_ytd_entry(mgr, &c) {
+            if let Some((h, d)) = super::gamedata::ytd_named(mgr, &format!("{c}.ytd")) {
                 set.add(h, d);
             }
         }
@@ -189,16 +248,84 @@ pub fn build_model_data(
         known: None,
     };
     let mut drawables = Vec::new();
-    for s in &sources {
+    let frag = match &model {
+        ModelFile::Yft(f) => Some(f),
+        _ => None,
+    };
+    // cloth bound vertices of a ped drawable dictionary only make sense on their cloth
+    let cloths = match (&model, &ocx.manager) {
+        (ModelFile::Ydd(d), Some(mgr)) => ydd_cloths(mgr, file, &stem)
+            .map(|dict| {
+                d.iter()
+                    .map(|(h, _)| {
+                        dict.get(h)
+                            .or_else(|| dict.cloths.first().filter(|_| dict.cloths.len() == 1))
+                            .cloned()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for (si, s) in sources.iter().enumerate() {
         let shader_for = |g: &cw_resource::drawable::DrawableGeometry| s.shader_for(g);
-        drawables.push(convert_drawable(
-            &s.name,
-            s.base,
-            &shader_for,
-            &mut tex,
-            None,
-        ));
+        let mut conv = convert_drawable(&s.name, s.base, &shader_for, &mut tex, None);
+        if let Some(Some(cloth)) = cloths.get(si) {
+            let skel = conv.skeleton.clone();
+            super::peds::apply_cloth(&mut conv, cloth, skel.as_ref());
+        }
+        drawables.push(if frag.is_some() {
+            super::vehicles::opaque_glass_vertices(conv)
+        } else {
+            conv
+        });
     }
+    // Models tree: a drawable or a fragment's main drawable have no prefix, the first
+    // drawable of a dictionary is the only one checked (`UpdateModelsUI`)
+    let mut place: Vec<Option<(Mat4, [Vec<Mat4>; 4])>> = vec![None; drawables.len()];
+    let mut prefix: Vec<String> = vec![String::new(); drawables.len()];
+    let mut default_on: Vec<bool> = (0..drawables.len()).map(|i| i == 0).collect();
+    if let Some(f) = frag {
+        // main and cloth are drawn, the drawable array is listed unchecked
+        let mut i = 0;
+        for (src, dr) in f.all_drawables() {
+            match src {
+                FragDrawableSource::Main | FragDrawableSource::Cloth => default_on[i] = true,
+                FragDrawableSource::Array(a) => {
+                    let n = f
+                        .drawable_array_names
+                        .get(a)
+                        .filter(|n| !n.is_empty())
+                        .cloned()
+                        .or_else(|| Some(dr.name.clone()).filter(|n| !n.is_empty()))
+                        .unwrap_or_else(|| "(No name)".into());
+                    prefix[i] = format!("{n} - ");
+                    default_on[i] = false;
+                }
+                FragDrawableSource::Child { .. } => continue,
+            }
+            i += 1;
+        }
+        // the physics children (`Renderer.RenderFragment`), wheels included
+        for c in super::vehicles::frag_children(f, &mut tex) {
+            place.push(Some((c.transform, c.model_transforms)));
+            prefix.push(format!("{} - ", c.group));
+            default_on.push(true);
+            drawables.push(c.conv);
+        }
+    }
+    let embedded = model
+        .embedded_textures()
+        .iter()
+        .flat_map(|d| d.textures.iter())
+        .map(|t| {
+            (
+                joaat_lower(&t.name.to_ascii_lowercase()),
+                (t.width, t.height),
+            )
+        })
+        .collect();
+    let details = model_details(&model, &drawables);
     let mut collision = Vec::new();
     for b in model.collision() {
         collision.extend(b.to_triangles());
@@ -225,6 +352,11 @@ pub fn build_model_data(
         lights,
         texset: set,
         collision,
+        place,
+        prefix,
+        default_on,
+        embedded,
+        details,
     })
 }
 
@@ -243,15 +375,15 @@ impl ModelViewer {
             gpu: Vec::new(),
             data,
             selected: 0,
-            show_all: false,
+            checked: Vec::new(),
             lod: 0,
+            venv: ViewEnv::default(),
+            tab: Tab::Models,
+            panel_visible: true,
+            errors: Vec::new(),
             viewport: Viewport3d::orbit(),
             scene: Scene::default(),
             framed: false,
-            show_collision: ybn,
-            show_skeleton: false,
-            show_bboxes: false,
-            show_geometry: true,
             extra_ytds: Vec::new(),
             rebuild: None,
             ocx: ocx.clone(),
@@ -276,9 +408,10 @@ impl ModelViewer {
             },
             widget_bone: None,
             view_height: 600.0,
-            control_light_dir: false,
-            sun_angles: (0.6, 0.9),
+            drawn: 0,
         };
+        // a collision file has nothing else to show (`LoadModel(YbnFile)`)
+        v.venv.opts.collision = ybn;
         // `ModelForm`: Widget.SnapAngleDegrees = 0
         v.widget.set_snap_angle_degrees(0.0);
         v.reset_gpu_state();
@@ -293,14 +426,24 @@ impl ModelViewer {
     }
 
     fn reset_gpu_state(&mut self) {
+        // a dictionary lists its drawables with a check box each (the first one checked)
+        let dict = self.ext == "ydd";
+        self.checked = (0..self.data.drawables.len())
+            .map(|i| !dict || self.data.default_on.get(i).copied().unwrap_or(i == 0))
+            .collect();
         self.gpu = self
             .data
             .drawables
             .iter()
-            .map(|d| {
+            .enumerate()
+            .map(|(di, d)| {
                 let mut g = DrawableGpu::default();
+                // `UpdateModelsUI`: only the high detail models are checked (the best LOD when
+                // there is no high one), and none of an unchecked fragment drawable
+                let best = d.best_lod(0).unwrap_or(0);
+                let on = dict || self.data.default_on.get(di).copied().unwrap_or(true);
                 for l in 0..4 {
-                    g.model_visible[l] = vec![true; d.lods[l].len()];
+                    g.model_visible[l] = vec![on && l == best; d.lods[l].len()];
                     g.geom_visible[l] = d.lods[l]
                         .iter()
                         .map(|m| vec![true; m.geometries.len()])
@@ -501,23 +644,23 @@ impl ModelViewer {
     }
 
     fn visible_drawables(&self) -> Vec<usize> {
-        if self.show_all {
-            (0..self.data.drawables.len()).collect()
-        } else if self.data.drawables.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.selected.min(self.data.drawables.len() - 1)]
-        }
+        (0..self.data.drawables.len())
+            .filter(|&d| self.checked.get(d).copied().unwrap_or(true))
+            .collect()
     }
 
     fn build_scene(&mut self, renderer: &mut Renderer) {
         self.scene.clear();
-        let lod = self.lod;
         let mut bounds = Aabb::EMPTY;
         let visible = self.visible_drawables();
         let mut repose = std::mem::take(&mut self.pose_dirty);
+        // upload every LOD with a checked model
         for &d in &visible {
-            repose |= self.ensure_uploaded(renderer, d, lod);
+            for lod in 0..4 {
+                if self.gpu[d].model_visible[lod].iter().any(|v| *v) {
+                    repose |= self.ensure_uploaded(renderer, d, lod);
+                }
+            }
         }
         if repose {
             // evaluate the animation and skin the skinned meshes
@@ -527,7 +670,7 @@ impl ModelViewer {
                 };
                 self.anim.apply(pose);
                 let palette = pose.skin().to_vec();
-                for id in self.gpu[d].ids[lod].iter().flatten().flatten() {
+                for id in self.gpu[d].ids.iter().flatten().flatten().flatten() {
                     if renderer.is_skinned_model(*id) {
                         renderer.set_skin_pose(*id, &palette);
                     }
@@ -539,6 +682,7 @@ impl ModelViewer {
             let conv = &self.data.drawables[d];
             let gpu = &self.gpu[d];
             let pose = self.poses.get(d).and_then(|p| p.as_ref());
+            let place = self.data.place.get(d).and_then(|p| p.as_ref());
             let has_transforms = pose.is_some()
                 && self
                     .ext_skeleton
@@ -546,15 +690,19 @@ impl ModelViewer {
                     .map(|e| &e.1)
                     .or(conv.skeleton.as_ref())
                     .is_some_and(|s| !s.transformations.is_empty());
-            if self.show_geometry {
+            for lod in 0..4 {
                 for (mi, model) in gpu.ids[lod].iter().enumerate() {
                     if !gpu.model_visible[lod].get(mi).copied().unwrap_or(true) {
                         continue;
                     }
-                    // models attached to a bone (not skinned) follow it
                     let cm = &conv.lods[lod][mi];
-                    let transform = match pose {
-                        Some(p) if has_transforms && !cm.is_skin => p
+                    let transform = match (place, pose) {
+                        // a physics child of a fragment sits at its frag transform
+                        (Some((t, mt)), _) => {
+                            *t * mt[lod].get(mi).copied().unwrap_or(Mat4::IDENTITY)
+                        }
+                        // models attached to a bone (not skinned) follow it
+                        (None, Some(p)) if has_transforms && !cm.is_skin => p
                             .abs()
                             .get(cm.bone_index as usize)
                             .copied()
@@ -576,23 +724,7 @@ impl ModelViewer {
                     }
                 }
             }
-            if self.show_bboxes {
-                let (mn, mx) = conv.bbox;
-                if mn.cmple(mx).all() {
-                    self.scene
-                        .add_aabb_lines(&Aabb::new(mn, mx), [255, 255, 0, 255]);
-                }
-                for m in &conv.lods[lod] {
-                    for g in &m.geometries {
-                        let (mn, mx) = g.info.aabb;
-                        if mn.cmple(mx).all() {
-                            self.scene
-                                .add_aabb_lines(&Aabb::new(mn, mx), [0, 200, 255, 200]);
-                        }
-                    }
-                }
-            }
-            if self.show_skeleton {
+            if self.venv.opts.skeletons {
                 let lines: Vec<(Vec3, Vec3)> = match pose {
                     Some(p) => (0..p.len())
                         .filter_map(|i| {
@@ -622,13 +754,15 @@ impl ModelViewer {
             }
         }
         self.draw_light_widget();
-        if self.show_collision {
+        if self.venv.opts.collision {
             for t in &self.data.collision {
                 let c = collision_colour(t, [255, 140, 40, 110]);
                 self.scene.add_triangle(t[0], t[1], t[2], c);
                 bounds = bounds.union(&Aabb::from_points(t.iter().copied()));
             }
         }
+        self.drawn = self.scene.instances.len();
+        self.venv.add_grid(&mut self.scene);
         if !self.framed {
             self.framed = true;
             if !bounds.is_valid() {
@@ -643,7 +777,6 @@ impl ModelViewer {
             }
             if bounds.is_valid() {
                 self.viewport.camera.frame_aabb(&bounds);
-                self.viewport.options.grid_z = bounds.min.z;
             }
         }
     }
@@ -722,266 +855,351 @@ impl ModelViewer {
         ui.separator();
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
-        super::panel_scroll(ui, "model_side_scroll", |ui| {
-            ui.heading(&self.name);
-            ui.label(&self.data.texture_summary);
-            if !self.data.missing_textures.is_empty() {
-                ui.collapsing("Missing textures", |ui| {
-                    for t in &self.data.missing_textures {
-                        ui.label(egui::RichText::new(t).color(egui::Color32::LIGHT_RED));
-                    }
-                });
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Reset camera").clicked() {
-                    self.framed = false;
-                    self.viewport.camera.set_mode(CameraMode::Orbit);
-                }
-                if self.ext != "ybn" && ui.button("Textures").clicked() {
+    /// The toolbar of `ModelForm`: Material / Texture / Light editors, the widget modes and the
+    /// Save menu.
+    fn toolbar(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
+        ui.horizontal(|ui| {
+            let model = self.ext != "ybn";
+            ui.add_enabled_ui(model, |ui| {
+                ui.toggle_value(&mut self.materials_open, "Material Editor");
+                if ui.button("Texture Editor").clicked() {
                     cx.actions.push(super::AppAction::Open(
                         self.source.clone(),
                         ViewMode::Texture,
                     ));
                 }
-                if self.ext != "ybn"
-                    && ui
-                        .button("Load YTD...")
-                        .on_hover_text("Add a texture dictionary from disk")
-                        .clicked()
-                    && self.rebuild.is_none()
-                {
-                    let picked = rfd::FileDialog::new()
-                        .add_filter("Texture dictionary", &["ytd"])
-                        .pick_files();
-                    if let Some(p) = picked {
-                        self.extra_ytds.extend(p);
-                        let src = self.source.clone();
-                        let ocx = self.ocx.clone();
-                        let extra = self.extra_ytds.clone();
-                        self.rebuild = Some(Pending::spawn(ui.ctx(), "reloading", move || {
-                            let f = src.load()?;
-                            build_model_data(&f, &ocx, &extra)
-                        }));
-                    }
-                }
-                if self.ext != "ybn" && ui.button("Export OBJ...").clicked() && self.save.is_none()
-                {
-                    let src = self.source.clone();
-                    let name = format!("{}.obj", crate::filetype::stem(&self.name));
-                    self.save = Some(Pending::spawn_thread(ui.ctx(), "exporting", move || {
-                        let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(&name)
-                            .add_filter("Wavefront OBJ", &["obj"])
-                            .save_file()
-                        else {
-                            return Ok(String::new());
-                        };
-                        let f = src.load()?;
-                        crate::export::export_obj(&f, &path, None)
-                    }));
-                }
+                ui.toggle_value(&mut self.lights_open, "Light Editor");
             });
-            ui.horizontal_wrapped(|ui| {
-                if self.ext != "ybn" {
-                    ui.toggle_value(&mut self.materials_open, "Materials");
-                    ui.toggle_value(&mut self.lights_open, "Lights");
+        });
+        ui.horizontal(|ui| {
+            let model = self.ext != "ybn";
+            for (mode, label) in [
+                (WidgetMode::Position, "Move"),
+                (WidgetMode::Rotation, "Rotate"),
+                (WidgetMode::Scale, "Scale"),
+            ] {
+                let on = self.widget.mode == mode;
+                if ui.selectable_label(on, label).clicked() {
+                    self.widget.mode = if on { WidgetMode::Default } else { mode };
+                }
+            }
+            ui.separator();
+            ui.add_enabled_ui(model, |ui| {
+                ui.menu_button("Save", |ui| {
                     if ui
-                        .button("Save...")
+                        .button("Save As...")
                         .on_hover_text(
-                            "Write the model with the edited shader parameters and lights \
-                             (resource writer)",
+                            "Write the model with the edited shader parameters and lights",
                         )
                         .clicked()
                         && self.save.is_none()
                     {
-                        let src = self.source.clone();
-                        let edits = self.edits();
-                        let stem = crate::filetype::stem(&self.name).to_string();
-                        let name = self.name.clone();
-                        self.save = Some(Pending::spawn_thread(ui.ctx(), "saving", move || {
-                            let Some(path) = rfd::FileDialog::new()
-                                .set_file_name(&name)
-                                .add_filter("Model", &[stem_ext(&name)])
-                                .save_file()
-                            else {
-                                return Ok(String::new());
-                            };
-                            let f = src.load()?;
-                            let bytes = save_model_bytes(&f, &stem, &edits)?;
-                            std::fs::write(&path, &bytes)
-                                .map_err(|e| format!("{}: {e}", path.display()))?;
-                            Ok(format!("Saved {} ({} bytes)", path.display(), bytes.len()))
-                        }));
+                        self.save_as(ui.ctx());
                     }
-                }
+                    ui.separator();
+                    if ui.button("Export OBJ...").clicked() && self.save.is_none() {
+                        self.export_obj(ui.ctx());
+                    }
+                    if ui
+                        .button("Load YTD...")
+                        .on_hover_text("Add a texture dictionary from disk")
+                        .clicked()
+                        && self.rebuild.is_none()
+                    {
+                        self.load_ytd(ui.ctx());
+                    }
+                });
             });
-            ui.separator();
+        });
+    }
 
-            // skeleton + animation
-            self.skeleton_and_anim_ui(ui, cx);
+    fn save_as(&mut self, ctx: &egui::Context) {
+        let src = self.source.clone();
+        let edits = self.edits();
+        let stem = crate::filetype::stem(&self.name).to_string();
+        let name = self.name.clone();
+        self.save = Some(Pending::spawn_thread(ctx, "saving", move || {
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&name)
+                .add_filter("Model", &[stem_ext(&name)])
+                .save_file()
+            else {
+                return Ok(String::new());
+            };
+            let f = src.load()?;
+            let bytes = save_model_bytes(&f, &stem, &edits)?;
+            std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(format!("Saved {} ({} bytes)", path.display(), bytes.len()))
+        }));
+    }
 
-            // drawables
-            if self.data.drawables.len() > 1 {
-                ui.checkbox(&mut self.show_all, "Show all drawables");
-                egui::ScrollArea::vertical()
-                    .id_salt("drawables")
-                    .max_height(160.0)
-                    .show(ui, |ui| {
-                        for (i, d) in self.data.drawables.iter().enumerate() {
-                            if ui.selectable_label(i == self.selected, &d.name).clicked() {
-                                self.selected = i;
-                                self.framed = false;
-                                if let Some(l) = d.best_lod(self.lod) {
-                                    self.lod = l;
-                                }
-                            }
-                        }
-                    });
-                ui.separator();
-            }
+    fn export_obj(&mut self, ctx: &egui::Context) {
+        let src = self.source.clone();
+        let name = format!("{}.obj", crate::filetype::stem(&self.name));
+        self.save = Some(Pending::spawn_thread(ctx, "exporting", move || {
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&name)
+                .add_filter("Wavefront OBJ", &["obj"])
+                .save_file()
+            else {
+                return Ok(String::new());
+            };
+            let f = src.load()?;
+            crate::export::export_obj(&f, &path, None)
+        }));
+    }
 
-            // LOD
-            if let Some(d) = self.data.drawables.get(self.selected) {
-                ui.horizontal(|ui| {
-                    ui.label("LOD:");
-                    for (i, l) in LODS.iter().enumerate() {
-                        let enabled = !d.lods[i].is_empty();
-                        ui.add_enabled_ui(enabled, |ui| {
-                            ui.selectable_value(&mut self.lod, i, lod_name(*l));
-                        });
-                    }
-                });
-                ui.label(format!(
-                    "LOD distances: {:.0} / {:.0} / {:.0} / {:.0}",
-                    d.lod_dists[0], d.lod_dists[1], d.lod_dists[2], d.lod_dists[3]
-                ));
-                if d.bone_count > 0 {
-                    ui.label(format!("Skeleton: {} bones", d.bone_count));
-                }
-            }
-            ui.separator();
+    fn load_ytd(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Texture dictionary", &["ytd"])
+            .pick_files();
+        if let Some(p) = picked {
+            self.extra_ytds.extend(p);
+            let src = self.source.clone();
+            let ocx = self.ocx.clone();
+            let extra = self.extra_ytds.clone();
+            self.rebuild = Some(Pending::spawn(ctx, "reloading", move || {
+                let f = src.load()?;
+                build_model_data(&f, &ocx, &extra)
+            }));
+        }
+    }
 
-            // view options
-            ui.collapsing("Options", |ui| {
-                let o = &mut self.viewport.options;
-                let line = cx
-                    .renderer
-                    .as_ref()
-                    .is_some_and(|r| r.supports_polygon_line());
-                ui.add_enabled(line, egui::Checkbox::new(&mut o.wireframe, "Wireframe"));
-                ui.checkbox(&mut o.textured, "Textured");
-                ui.checkbox(&mut o.vertex_colours, "Vertex colours");
-                ui.checkbox(&mut o.backface_cull, "Back-face culling");
-                ui.horizontal(|ui| {
-                    ui.label("Shading:");
-                    ui.selectable_value(&mut o.shading, Shading::Lit, "Lit");
-                    ui.selectable_value(&mut o.shading, Shading::Unlit, "Unlit");
-                    ui.selectable_value(&mut o.shading, Shading::Normals, "Normals");
-                });
-                ui.checkbox(
-                    &mut self.control_light_dir,
-                    "Control light direction (right-drag)",
-                );
+    /// The tools panel: toolbar, hide button and CodeWalker's tabs.
+    fn tools_panel(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
+        self.toolbar(ui, cx);
+        ui.horizontal(|ui| {
+            ui.weak("Tools");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut self.sun_angles.0,
-                            -std::f32::consts::PI..=std::f32::consts::PI,
-                        )
-                        .text("Light azimuth"),
-                    )
-                    .changed()
-                    | ui.add(
-                        egui::Slider::new(&mut self.sun_angles.1, 0.05..=1.57)
-                            .text("Light elevation"),
-                    )
-                    .changed()
+                    .small_button(">>")
+                    .on_hover_text("Hide the tools panel")
+                    .clicked()
                 {
-                    let (az, el) = self.sun_angles;
-                    o.sun_dir = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin());
+                    self.panel_visible = false;
                 }
-                ui.checkbox(&mut o.show_grid, "Grid");
-                ui.checkbox(&mut o.show_sky, "Sky");
-                ui.checkbox(&mut self.show_geometry, "Show geometry");
-                ui.checkbox(&mut self.show_collision, "Show collision")
-                    .on_hover_text(format!("{} triangles", self.data.collision.len()));
-                ui.checkbox(&mut self.show_skeleton, "Show skeleton");
-                ui.checkbox(&mut self.show_bboxes, "Show bounding boxes");
             });
-            ui.separator();
-
-            // model / geometry tree
-            let lod = self.lod;
-            let sel = self.selected;
-            if let (Some(d), Some(gpu)) = (self.data.drawables.get(sel), self.gpu.get_mut(sel)) {
-                let (mut verts, mut tris) = (0, 0);
-                for (mi, m) in d.lods[lod].iter().enumerate() {
-                    let id = ui.make_persistent_id(("model", sel, lod, mi));
-                    egui::collapsing_header::CollapsingState::load_with_default_open(
-                        ui.ctx(),
-                        id,
-                        true,
-                    )
-                    .show_header(ui, |ui| {
-                        if let Some(v) = gpu.model_visible[lod].get_mut(mi) {
-                            ui.checkbox(v, "");
-                        }
-                        ui.label(format!(
-                            "Model {mi} ({} geometries, mask {:#x})",
-                            m.geometries.len(),
-                            m.render_mask
-                        ));
-                    })
-                    .body(|ui| {
-                        for (gi, g) in m.geometries.iter().enumerate() {
-                            verts += g.info.vertices;
-                            tris += g.info.triangles;
-                            ui.horizontal(|ui| {
-                                if let Some(v) = gpu.geom_visible[lod]
-                                    .get_mut(mi)
-                                    .and_then(|v| v.get_mut(gi))
-                                {
-                                    ui.checkbox(v, "");
-                                }
-                                let label = format!("Geometry {gi}: {}", g.info.shader);
-                                ui.collapsing(label, |ui| {
-                                    ui.label(format!(
-                                        "{} vertices, {} triangles, bucket {}, {:?}",
-                                        g.info.vertices,
-                                        g.info.triangles,
-                                        g.info.render_bucket,
-                                        g.info.alpha
-                                    ));
-                                    if let Some(e) = &g.info.error {
-                                        ui.colored_label(egui::Color32::LIGHT_RED, e);
-                                    }
-                                    for (p, t, found) in &g.info.textures {
-                                        let c = if *found {
-                                            egui::Color32::LIGHT_GREEN
-                                        } else {
-                                            egui::Color32::LIGHT_RED
-                                        };
-                                        ui.colored_label(c, format!("{p}: {t}"));
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-                ui.separator();
-                ui.label(format!(
-                    "{verts} vertices, {tris} triangles (expanded models)"
-                ));
-            }
-            if let Some(r) = cx.renderer.as_ref() {
-                let s = r.stats;
-                ui.label(format!(
-                    "Drawn: {} instances, {} draw calls, {} triangles",
-                    s.instances_drawn, s.draw_calls, s.triangles
-                ));
+        });
+        ui.horizontal(|ui| {
+            for (t, name) in TABS {
+                ui.selectable_value(&mut self.tab, t, name);
             }
         });
+        ui.separator();
+        let uid = self.uid;
+        match self.tab {
+            Tab::Models => {
+                super::panel_scroll(ui, ("model_tab_models", uid), |ui| self.models_tab(ui, cx))
+            }
+            Tab::Materials => super::panel_scroll(ui, ("model_tab_materials", uid), |ui| {
+                self.materials_tab(ui)
+            }),
+            Tab::Details => super::panel_scroll(ui, ("model_tab_details", uid), |ui| {
+                egui::Grid::new("model_details")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in &self.data.details {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            }),
+            Tab::Options => super::panel_scroll(ui, ("model_tab_options", uid), |ui| {
+                self.options_tab(ui, cx)
+            }),
+        }
+    }
+
+    /// Models tab (`ModelsTreeView`): every model of every LOD with a check box, its
+    /// geometries below; a dictionary has a node per drawable. Then the clip controls.
+    fn models_tab(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
+        let dict = self.ext == "ydd";
+        let uid = self.uid;
+        let mut select = None;
+        for d in 0..self.data.drawables.len() {
+            let (Some(conv), Some(gpu)) = (self.data.drawables.get(d), self.gpu.get_mut(d)) else {
+                continue;
+            };
+            let prefix = self.data.prefix.get(d).map(String::as_str).unwrap_or("");
+            let mut nodes = |ui: &mut egui::Ui| {
+                for (lod, lod_name) in LOD_NAMES.iter().enumerate() {
+                    for (mi, m) in conv.lods[lod].iter().enumerate() {
+                        let n = m.geometries.len();
+                        let label = format!(
+                            "{prefix}{} {} ({n} geometr{})",
+                            lod_name,
+                            mi + 1,
+                            if n != 1 { "ies" } else { "y" }
+                        );
+                        let id = ui.make_persistent_id(("model_node", uid, d, lod, mi));
+                        egui::collapsing_header::CollapsingState::load_with_default_open(
+                            ui.ctx(),
+                            id,
+                            true,
+                        )
+                        .show_header(ui, |ui| {
+                            if let Some(v) = gpu.model_visible[lod].get_mut(mi) {
+                                ui.checkbox(v, label);
+                            }
+                        })
+                        .body(|ui| {
+                            for (gi, g) in m.geometries.iter().enumerate() {
+                                let Some(v) = gpu.geom_visible[lod]
+                                    .get_mut(mi)
+                                    .and_then(|v| v.get_mut(gi))
+                                else {
+                                    continue;
+                                };
+                                let r = ui.checkbox(
+                                    v,
+                                    format!("{} verts, {}", g.info.vertices, g.info.shader),
+                                );
+                                if let Some(e) = &g.info.error {
+                                    r.on_hover_text(e);
+                                }
+                            }
+                        });
+                    }
+                }
+            };
+            if dict {
+                let id = ui.make_persistent_id(("model_drawable", uid, d));
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    self.checked.get(d).copied().unwrap_or(false),
+                )
+                .show_header(ui, |ui| {
+                    if let Some(c) = self.checked.get_mut(d) {
+                        ui.checkbox(c, "");
+                    }
+                    if ui
+                        .selectable_label(d == self.selected, &conv.name)
+                        .clicked()
+                    {
+                        select = Some(d);
+                    }
+                })
+                .body(|ui| nodes(ui));
+            } else {
+                nodes(ui);
+            }
+        }
+        if let Some(d) = select {
+            self.selected = d;
+            if let Some(c) = self.checked.get_mut(d) {
+                *c = true;
+            }
+            if let Some(l) = self.data.drawables[d].best_lod(0) {
+                self.lod = l;
+            }
+        }
+        ui.separator();
+        self.skeleton_and_anim_ui(ui, cx);
+    }
+
+    /// Materials tab (`TexturesTreeView`): the textures of every geometry.
+    fn materials_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(&self.data.texture_summary);
+        if !self.data.missing_textures.is_empty() {
+            ui.collapsing("Missing textures", |ui| {
+                for t in &self.data.missing_textures {
+                    ui.label(egui::RichText::new(t).color(egui::Color32::LIGHT_RED));
+                }
+            });
+        }
+        ui.separator();
+        let uid = self.uid;
+        for (d, conv) in self.data.drawables.iter().enumerate() {
+            let prefix = self.data.prefix.get(d).map(String::as_str).unwrap_or("");
+            for (lod, lod_name) in LOD_NAMES.iter().enumerate() {
+                for (mi, m) in conv.lods[lod].iter().enumerate() {
+                    let n = m.geometries.len();
+                    let label = format!(
+                        "{prefix}{} {} ({n} geometr{})",
+                        lod_name,
+                        mi + 1,
+                        if n != 1 { "ies" } else { "y" }
+                    );
+                    egui::CollapsingHeader::new(label)
+                        .id_salt(("model_tex_node", uid, d, lod, mi))
+                        .default_open(lod == 0)
+                        .show(ui, |ui| {
+                            for (gi, g) in m.geometries.iter().enumerate() {
+                                egui::CollapsingHeader::new(format!(
+                                    "{} verts, {}",
+                                    g.info.vertices, g.info.shader
+                                ))
+                                .id_salt(("model_tex_geom", uid, d, lod, mi, gi))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    for (p, t, found) in &g.info.textures {
+                                        let text = match self
+                                            .data
+                                            .embedded
+                                            .get(&joaat_lower(&t.to_ascii_lowercase()))
+                                        {
+                                            Some((w, h)) => {
+                                                format!("{p}: {t} ({w}x{h}, embedded)")
+                                            }
+                                            None => format!("{p}: {t}"),
+                                        };
+                                        if *found {
+                                            ui.label(text);
+                                        } else {
+                                            ui.colored_label(egui::Color32::LIGHT_RED, text)
+                                                .on_hover_text("Texture not found");
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
+        }
+    }
+
+    /// Options tab: CodeWalker's Render, Lighting and Helpers pages.
+    fn options_tab(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
+        let line = cx
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.supports_polygon_line());
+        ui.strong("Render");
+        self.venv.render_ui(
+            ui,
+            &mut self.viewport.options.wireframe,
+            line,
+            "model",
+            Some("Show Fragments Glass Outlines"),
+        );
+        ui.separator();
+        ui.strong("Lighting");
+        self.venv.lighting_ui(ui);
+        ui.separator();
+        ui.strong("Helpers");
+        ui.checkbox(&mut self.show_light_gizmos, "Show Light Outlines");
+        ui.horizontal(|ui| {
+            ui.label("Snap angle (deg):");
+            let mut snap = self.widget.snap_angle_degrees();
+            if ui
+                .add(
+                    egui::DragValue::new(&mut snap)
+                        .range(0.0..=180.0)
+                        .fixed_decimals(1),
+                )
+                .changed()
+            {
+                self.widget.set_snap_angle_degrees(snap);
+            }
+        });
+        ui.separator();
+        if ui.button("Reset camera").clicked() {
+            self.framed = false;
+            self.viewport.camera.set_mode(CameraMode::Orbit);
+        }
     }
 }
 
@@ -1620,7 +1838,11 @@ impl Viewer for ModelViewer {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
+        let ctx = ui.ctx().clone();
         poll_save(&mut self.save, cx.toasts);
+        if let Some(e) = self.venv.poll(&ctx, &self.ocx, cx.renderer.as_deref_mut()) {
+            self.errors.push(e);
+        }
         if let Some(p) = &mut self.rebuild
             && let Some(r) = p.poll()
         {
@@ -1635,20 +1857,52 @@ impl Viewer for ModelViewer {
                     cx.toasts
                         .info(format!("{}: {}", self.name, self.data.texture_summary));
                 }
-                Err(e) => cx.toasts.error(e),
+                Err(e) => {
+                    self.errors.push(e.clone());
+                    cx.toasts.error(e);
+                }
             }
         }
         if self.anim.tick(ui.input(|i| i.stable_dt) as f64) {
             self.pose_dirty = true;
         }
         if self.anim.playing && self.anim.clip().is_some() {
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
-        egui::Panel::right("model_side")
-            .resizable(true)
-            .default_size(300.0)
-            .size_range(160.0..=900.0)
-            .show(ui, |ui| self.side_panel(ui, cx));
+        self.venv.apply(&mut self.viewport.options);
+        if self.venv.opts.status_bar {
+            egui::Panel::bottom(("model_status", self.uid)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&self.name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!("Drawn: {} geom", self.drawn));
+                    });
+                });
+            });
+        }
+        if self.venv.opts.error_console {
+            egui::Panel::bottom(("model_console", self.uid))
+                .resizable(true)
+                .default_size(110.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("model_console_scroll")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for e in &self.errors {
+                                ui.label(e);
+                            }
+                        });
+                });
+        }
+        if self.panel_visible {
+            egui::Panel::right(("model_side", self.uid))
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(220.0..=900.0)
+                .show(ui, |ui| self.tools_panel(ui, cx));
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let Some(renderer) = cx.renderer.as_deref_mut() else {
                 ui.label("3D rendering is not available (no wgpu device).");
@@ -1661,19 +1915,28 @@ impl Viewer for ModelViewer {
                 self.rebuild_material(renderer, g);
             }
             self.build_scene(renderer);
-            let out = self.viewport.show(ui, renderer, &self.scene);
+            let out = self
+                .venv
+                .show(ui, &mut self.viewport, renderer, &self.scene);
             self.update_light_widget(&out);
-            if self.control_light_dir && out.right_down {
-                let d = ui.input(|i| i.pointer.delta());
-                self.sun_angles.0 += d.x * 0.01;
-                self.sun_angles.1 = (self.sun_angles.1 + d.y * 0.01).clamp(0.05, 1.57);
-                let (az, el) = self.sun_angles;
-                self.viewport.options.sun_dir =
-                    Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin());
+            if !self.panel_visible {
+                let rect = out.rect;
+                egui::Area::new(egui::Id::unique(("model_show_tools", self.uid)))
+                    .fixed_pos(egui::pos2(rect.max.x - 34.0, rect.min.y + 6.0))
+                    .order(egui::Order::Middle)
+                    .show(&ctx, |ui| {
+                        if ui
+                            .button("<<")
+                            .on_hover_text("Show the tools panel")
+                            .clicked()
+                        {
+                            self.panel_visible = true;
+                        }
+                    });
             }
         });
-        self.materials_window(ui.ctx());
-        self.lights_window(ui.ctx());
+        self.materials_window(&ctx);
+        self.lights_window(&ctx);
     }
 
     fn on_close(&mut self, renderer: Option<&mut Renderer>) {
@@ -1681,6 +1944,59 @@ impl Viewer for ModelViewer {
             self.free_gpu(r);
         }
     }
+}
+
+/// Rows of the Details tab: the properties of the (first) drawable.
+fn model_details(model: &ModelFile, drawables: &[ConvertedDrawable]) -> Vec<(String, String)> {
+    let v3 = |v: Vec3| format!("{}, {}, {}", v.x, v.y, v.z);
+    let mut rows = Vec::new();
+    let sources = model.sources("", false);
+    if let Some(s) = sources.first() {
+        let b = s.base;
+        rows.push(("BoundingBoxMax".to_string(), v3(b.bounding_box_max)));
+        rows.push(("BoundingBoxMin".into(), v3(b.bounding_box_min)));
+        rows.push(("BoundingCenter".into(), v3(b.bounding_center)));
+        rows.push((
+            "BoundingSphereRadius".into(),
+            b.bounding_sphere_radius.to_string(),
+        ));
+        rows.push((
+            "DrawableModels".into(),
+            format!(
+                "High: {}, Med: {}, Low: {}, VLow: {}",
+                b.models.high.len(),
+                b.models.med.len(),
+                b.models.low.len(),
+                b.models.vlow.len()
+            ),
+        ));
+        rows.push(("LightAttributes".into(), s.lights.len().to_string()));
+        rows.push((
+            "ShaderGroup".into(),
+            s.group
+                .map(|g| format!("{} shaders", g.shaders.len()))
+                .unwrap_or_default(),
+        ));
+        rows.push((
+            "Skeleton".into(),
+            b.skeleton
+                .as_ref()
+                .map(|k| format!("{} bones", k.bones.len()))
+                .unwrap_or_default(),
+        ));
+    }
+    if let Some(d) = drawables.first() {
+        rows.push((
+            "LodDist".into(),
+            format!(
+                "High: {}, Med: {}, Low: {}, VLow: {}",
+                d.lod_dists[0], d.lod_dists[1], d.lod_dists[2], d.lod_dists[3]
+            ),
+        ));
+    }
+    rows.push(("Drawables".into(), drawables.len().to_string()));
+    rows.sort();
+    rows
 }
 
 #[cfg(test)]
@@ -1823,5 +2139,119 @@ mod light_widget_tests {
         // and the getter returns what was set
         let back = light_orientation(&l);
         assert!(back.dot(turn * q).abs() > 0.9999);
+    }
+}
+
+#[cfg(test)]
+mod frag_tests {
+    use super::*;
+    use crate::viewers::gamedata::best_entry;
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut f = Box::pin(f);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn manager() -> Option<RpfManager> {
+        let game = std::env::var("GTA_FOLDER")
+            .unwrap_or_else(|_| r"C:\Program Files\Epic Games\GTAV".to_string());
+        if !std::path::Path::new(&game).is_dir() {
+            return None;
+        }
+        let cache = std::path::PathBuf::from(std::env::var("APPDATA").ok()?)
+            .join("codewalker-rs")
+            .join("keys.bin");
+        let keys =
+            cw_crypto::GtaKeys::load_for_game(std::path::Path::new(&game), false, Some(&cache))
+                .ok()?;
+        let opts = cw_rpf::RpfManagerOptions {
+            keys: Some(keys),
+            key_cache: Some(cache),
+            ..Default::default()
+        };
+        RpfManager::init(&game, &opts).ok()
+    }
+
+    /// A vehicle fragment opened as a file draws like CodeWalker's Model Viewer: the physics
+    /// children with all four wheels, textured through the texture dictionary parents, with
+    /// the skydome and no grid. Writes a PNG to `$MODEL_PNG_DIR` when set.
+    #[test]
+    #[ignore = "needs the game and a GPU"]
+    fn vehicle_yft_draws_children_wheels_and_textures() {
+        let Some(mgr) = manager() else { return };
+        let name = std::env::var("MODEL_NAME").unwrap_or_else(|_| "driftfuto_hi.yft".into());
+        let e = best_entry(&mgr, &name).expect("the yft");
+        let raw = e.extract_resource().unwrap();
+        let file = LoadedFile::new(name.clone(), FileSource::Entry(e), vec![], Some(raw));
+        let mgr = Arc::new(mgr);
+        let ocx = OpenCtx {
+            manager: Some(mgr.clone()),
+            supports_bc: true,
+        };
+        let mut v = ModelViewer::new(&file, &ocx).unwrap();
+        let d = &v.data;
+        println!(
+            "{} drawables, {} placed children, {}",
+            d.drawables.len(),
+            d.place.iter().flatten().count(),
+            d.texture_summary
+        );
+        println!("missing: {:?}", d.missing_textures);
+        let wheels = d
+            .drawables
+            .iter()
+            .zip(&d.place)
+            .filter(|(c, p)| p.is_some() && c.name.starts_with("wheel_"))
+            .count();
+        assert!(wheels >= 4, "{wheels} wheels");
+        assert!(
+            d.missing_textures.len() <= 2,
+            "missing {:?}",
+            d.missing_textures
+        );
+        // defaults of `ModelForm`: no grid, skydome, HDR and shadows on
+        assert!(!v.venv.opts.grid && v.venv.opts.skydome && v.venv.opts.hdr);
+        let instance = cw_render::wgpu::Instance::new(
+            cw_render::wgpu::InstanceDescriptor::new_without_display_handle(),
+        );
+        let Some(adapter) = cw_render::test_adapter(&instance) else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&cw_render::wgpu::DeviceDescriptor {
+                required_features: cw_render::optional_features() & adapter.features(),
+                required_limits: cw_render::wgpu::Limits::default(),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let mut r = Renderer::from_device(device, queue);
+        v.venv.env = super::super::viewenv::load_env(&mgr, true).ok();
+        if let Some(env) = &v.venv.env {
+            r.set_sky_textures(env.stars.as_ref(), env.moon.as_ref());
+        }
+        v.venv.apply(&mut v.viewport.options);
+        v.build_scene(&mut r);
+        assert!(v.drawn > 20, "{} geometries drawn", v.drawn);
+        let env = v.venv.environment(0.0);
+        r.set_environment(env);
+        let (w, h) = (900u32, 600u32);
+        let target = r.create_target(w, h);
+        r.render(&target, &v.viewport.camera, &v.scene, &v.viewport.options);
+        let px = r.read_pixels(&target);
+        if let Ok(dir) = std::env::var("MODEL_PNG_DIR") {
+            let img = image::RgbaImage::from_raw(w, h, px).unwrap();
+            let p = std::path::Path::new(&dir).join(format!("{name}.png"));
+            img.save(&p).unwrap();
+            println!("wrote {}", p.display());
+        }
     }
 }

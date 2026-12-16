@@ -170,6 +170,8 @@ pub struct WorldView {
     state: State,
     status: Arc<Mutex<String>>,
     generation: u64,
+    /// The saved time of day was applied.
+    hour_restored: bool,
     /// Options.
     pub options: WorldOptions,
     slots: HashMap<DrawableId, Slot>,
@@ -193,8 +195,11 @@ pub struct WorldView {
     pub gpu: gpu_budget::GpuBudget,
     aspect: f32,
     last_frame_ms: f32,
-    /// Frames counted since `fps_start`, and the last measured frames per second.
+    /// Frames counted for the next fps value, the time of the previous frame
+    /// (`fps_start`), and the last measured frames per second.
     fps_frames: u32,
+    /// Time those frames took, without the idle gaps.
+    fps_time: f32,
     fps_start: Option<Instant>,
     fps: f32,
     dlc_names: Vec<String>,
@@ -226,6 +231,7 @@ impl Default for WorldView {
             state: State::Idle,
             status: Arc::new(Mutex::new(String::new())),
             generation: 0,
+            hour_restored: false,
             options: WorldOptions::default(),
             slots: HashMap::new(),
             jobs: Vec::new(),
@@ -245,6 +251,7 @@ impl Default for WorldView {
             aspect: 1.6,
             last_frame_ms: 0.0,
             fps_frames: 0,
+            fps_time: 0.0,
             fps_start: None,
             fps: 0.0,
             dlc_names: Vec::new(),
@@ -1040,6 +1047,13 @@ impl WorldView {
                 _ => None,
             };
             let info = stats::StatsInfo {
+                cam: self.viewport.camera.eye().to_array(),
+                visible: self.visible_count,
+                drawn: self.scene.instances.len(),
+                converting: self.jobs.len(),
+                queued_upload: self.ready.len(),
+                frame_ms: self.last_frame_ms,
+                fps: self.fps,
                 cache_queue: c.map_or(0, |c| c.pending),
                 cache_items: c.map_or(0, |c| c.files),
                 cache_bytes: c.map_or(0, |c| c.used_bytes),
@@ -1088,22 +1102,35 @@ impl WorldView {
         toasts: &mut Toasts,
     ) {
         let t0 = Instant::now();
-        // frames per second, counted over half a second of real frames
-        self.fps_frames += 1;
-        match self.fps_start {
-            Some(s) if t0.duration_since(s).as_secs_f32() >= 0.5 => {
-                self.fps = self.fps_frames as f32 / t0.duration_since(s).as_secs_f32();
-                self.fps_frames = 0;
-                self.fps_start = Some(t0);
+        // Frames per second over half a second of consecutive frames. The view
+        // only repaints when something changes, so the idle gaps between
+        // repaints are left out; otherwise an idle view would read as slow.
+        if let Some(prev) = self.fps_start {
+            let dt = t0.duration_since(prev).as_secs_f32();
+            if dt < 0.1 {
+                self.fps_frames += 1;
+                self.fps_time += dt;
             }
-            None => self.fps_start = Some(t0),
-            _ => {}
+            if self.fps_time >= 0.5 {
+                self.fps = self.fps_frames as f32 / self.fps_time;
+                self.fps_frames = 0;
+                self.fps_time = 0.0;
+            }
         }
+        self.fps_start = Some(t0);
         let ctx = ui.ctx().clone();
         let Some(renderer) = renderer else {
             ui.label("3D rendering is not available (no wgpu device).");
             return;
         };
+        if !self.hour_restored {
+            self.hour_restored = true;
+            if settings.controls.save_time_of_day
+                && let Some(h) = settings.controls.saved_hour
+            {
+                self.options.hour = h.rem_euclid(24.0);
+            }
+        }
         if self.generation != generation {
             self.reset(Some(renderer));
             self.generation = generation;
@@ -1188,53 +1215,37 @@ impl WorldView {
         self.selection_frame(renderer);
         laps.lap("selection");
 
-        // status bar
+        // status bar (WorldForm StatusStrip: StatusLabel, MousedLabel, StatsLabel)
         if self.panel.opts.status_bar {
+            let stats_text = format!(
+                "Drawn: {} geom, Loaded: {} dr, {} tx, Vram: {}, Fps: {}",
+                self.scene.instances.len(),
+                self.slots.len(),
+                renderer.texture_count(),
+                stats::format_bytes(renderer.gpu_memory().total() as usize),
+                self.fps.round() as i64
+            );
+            let status_text = "World loaded";
+            let moused = self.sel.hover_name().unwrap_or("").to_string();
             egui::Panel::bottom("world_status").show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("world_status_scroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let p = self.viewport.camera.eye();
-                            ui.monospace(format!("cam {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
-                            ui.separator();
-                            ui.label(format!(
-                        "{} visible, {} drawn, {} models, {} converting, {} queued for upload",
-                        self.visible_count,
-                        self.scene.instances.len(),
-                        self.slots.len(),
-                        self.jobs.len(),
-                        self.ready.len()
-                    ));
-                            if let State::Ready { cache, .. } = &self.state {
-                                let s = cache.stats();
-                                ui.separator();
-                                if ui
-                                    .add(
-                                        egui::Label::new(format!(
-                                            "cache {} files, {:.0} MB, {} pending",
-                                            s.files,
-                                            s.used_bytes as f64 / 1048576.0,
-                                            s.pending
-                                        ))
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("Double click for the performance statistics")
-                                    .double_clicked()
-                                {
-                                    self.stats.open = true;
-                                }
-                            }
-                            ui.separator();
-                            ui.label(format!("{:.0} fps", self.fps)).on_hover_text(
-                                "Frames per second (the app only redraws while something changes)",
-                            );
-                            ui.separator();
-                            ui.label(format!("{:.1} ms", self.last_frame_ms))
-                                .on_hover_text("CPU time of the last world view update");
-                        })
+                ui.horizontal(|ui| {
+                    let mut open_stats = false;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        open_stats = ui
+                            .add(egui::Label::new(&stats_text).sense(egui::Sense::click()))
+                            .on_hover_text("Double click for the performance statistics")
+                            .double_clicked();
+                        ui.separator();
+                        ui.add(egui::Label::new(&moused).truncate());
+                        ui.separator();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(status_text).truncate());
+                        });
                     });
+                    if open_stats {
+                        self.stats.open = true;
+                    }
+                });
             });
         }
         laps.lap("status bar");
@@ -1283,6 +1294,9 @@ impl WorldView {
         if settings.controls.save_position {
             // CodeWalker saves the camera entity (pivot) position as StartPosition
             settings.world_camera = Some(self.viewport.camera.target.to_array());
+        }
+        if settings.controls.save_time_of_day {
+            settings.controls.saved_hour = Some(self.options.hour);
         }
         // keep streaming while work is pending
         if !self.jobs.is_empty() || !self.ready.is_empty() {
