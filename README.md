@@ -156,7 +156,8 @@ or Cursor search and inspect the game files: find files, read model and texture 
 archetypes, find where props are placed in the map, and export models as XML for Sollumz. It opens the game once
 and keeps it loaded, so lookups are fast.
 
-It never changes game files. `export_xml` is the only tool that writes, and only into the folder it is given.
+It never changes game files. `export_xml` and `export_textures` are the only tools that write, and only into the
+folder they are given.
 
 `cw-mcp.exe` is in the release zip. To build it yourself:
 
@@ -194,6 +195,7 @@ placement index at startup, `--lazy` to open the game on the first call instead,
 | `file_info` | Summary of a model, texture dictionary, collision file, archive and more |
 | `meta_to_xml` | YMAP, YTYP, YMT, `.meta`, PSO and RBF to XML, returned in parts |
 | `export_xml` | YDR, YDD, YFT, YTD or YBN to CodeWalker XML with DDS textures, ready for Sollumz |
+| `export_textures` | Textures of many YTDs at once (a pattern, a list or a JSON file of paths) as DDS, grouped by folder |
 | `list_textures` | Textures of a YTD, or embedded in a YDR, YDD or YFT |
 | `preview_texture` | A texture as a downscaled PNG the assistant can look at |
 | `find_texture` | Which YTD holds a texture, following HD and parent dictionaries |

@@ -162,6 +162,27 @@ pub struct ExportXmlArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ExportTexturesArgs {
+    /// Glob or substring matched against the full lowercase archive path of every YTD, e.g.
+    /// `*\mp_m_freemode_01_male_heist\berd_diff_*`. Optional when `paths` / `paths_file` are given.
+    pub pattern: Option<String>,
+    /// More YTDs: archive paths, disk paths, or a disk folder with a glob file name
+    /// (`C:\stream\berd\*berd_diff_*.ytd`).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Disk path of a JSON file holding an array of such paths (for long lists).
+    pub paths_file: Option<String>,
+    /// Absolute folder to write the DDS files into (created if missing).
+    pub output_dir: String,
+    /// Write each source folder's textures to `<output_dir>\<folder name>\` (default true), so
+    /// same-named textures of different DLCs don't overwrite each other.
+    pub group_by_folder: Option<bool>,
+    /// Write each YTD's textures to `<output_dir>\\<ytd file name without extension>\\` instead
+    /// (default false). Use it when textures inside different YTDs share names.
+    pub group_by_file: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct PreviewArgs {
     /// YTD (or YDR / YDD / YFT with embedded textures): archive path, bare name or disk path.
     pub path: String,
@@ -563,6 +584,131 @@ impl CwServer {
                 "texture_files": files,
                 "extra_ytds": extra,
                 "xml_bytes": xml.len(),
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Batch-export textures as DDS from many YTDs in one call: every archive YTD matching `pattern`, plus `paths` / `paths_file` (archive paths, disk paths or disk globs). Textures go to <output_dir>\\<source folder>\\<texture>.dds; when a pattern matches the same folder in several DLC / patch packs, patch and update versions win. Returns counts per folder, not every texture name."
+    )]
+    async fn export_textures(&self, Parameters(a): Parameters<ExportTexturesArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let out = std::path::PathBuf::from(&a.output_dir);
+            if !out.is_absolute() {
+                anyhow::bail!("output_dir must be an absolute path");
+            }
+            let group = a.group_by_folder.unwrap_or(true);
+            let by_file = a.group_by_file.unwrap_or(false);
+            let rank = |p: &str| {
+                let p = p.to_lowercase();
+                if p.contains("patch") {
+                    2
+                } else if p.starts_with("update") {
+                    1
+                } else {
+                    0
+                }
+            };
+            // (sort key, folder, input loader)
+            let mut jobs: Vec<(u8, String, String)> = Vec::new();
+            if let Some(pat) = a.pattern.as_deref().filter(|p| !p.is_empty()) {
+                let pat = Pattern::new(&pat.to_lowercase());
+                for e in g.mgr.iter_entries() {
+                    let en = e.entry();
+                    if en.is_file() && en.path.ends_with(".ytd") && pat.matches(&en.path) {
+                        jobs.push((rank(&en.path), String::new(), en.path.clone()));
+                    }
+                }
+            }
+            let mut specs = a.paths.clone();
+            if let Some(f) = &a.paths_file {
+                let txt = std::fs::read_to_string(f)?;
+                let list: Vec<String> = serde_json::from_str(&txt)?;
+                specs.extend(list);
+            }
+            for spec in specs {
+                let p = std::path::Path::new(&spec);
+                let fname = p
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if fname.contains(['*', '?']) && p.parent().is_some_and(|d| d.is_dir()) {
+                    let pat = Pattern::new(&fname.to_lowercase());
+                    for ent in std::fs::read_dir(p.parent().unwrap())?.filter_map(|e| e.ok()) {
+                        let n = ent.file_name().to_string_lossy().to_lowercase();
+                        if pat.matches(&n) {
+                            jobs.push((3, String::new(), ent.path().display().to_string()));
+                        }
+                    }
+                } else {
+                    jobs.push((rank(&spec), String::new(), spec));
+                }
+            }
+            for j in jobs.iter_mut() {
+                let parts: Vec<&str> = j.2.split(['\\', '/']).collect();
+                j.1 = if parts.len() >= 2 {
+                    parts[parts.len() - 2].to_lowercase()
+                } else {
+                    String::new()
+                };
+            }
+            jobs.sort_by(|x, y| x.0.cmp(&y.0).then(x.2.cmp(&y.2)));
+            let mut per_folder: std::collections::BTreeMap<String, usize> = Default::default();
+            let mut errors: Vec<String> = Vec::new();
+            let (mut ytds, mut textures) = (0usize, 0usize);
+            for (_, folder, spec) in &jobs {
+                let stem = std::path::Path::new(&spec.replace('\\', "/"))
+                    .file_stem()
+                    .map(|f| f.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let dir = if by_file && !stem.is_empty() {
+                    out.join(&stem)
+                } else if group && !folder.is_empty() {
+                    out.join(folder)
+                } else {
+                    out.clone()
+                };
+                let res = (|| -> anyhow::Result<usize> {
+                    std::fs::create_dir_all(&dir)?;
+                    let yi = load(&g, spec)?;
+                    let tex = collect_textures(&yi)?;
+                    let (n, errs) = cw_cli::export::export_textures(
+                        &tex,
+                        &dir,
+                        cw_cli::export::TexFormat::Dds,
+                    )?;
+                    for e in errs.iter().take(3) {
+                        if errors.len() < 50 {
+                            errors.push(format!("{spec}: {e:?}"));
+                        }
+                    }
+                    Ok(n)
+                })();
+                match res {
+                    Ok(n) => {
+                        ytds += 1;
+                        textures += n;
+                        *per_folder.entry(folder.clone()).or_default() += n;
+                    }
+                    Err(e) => {
+                        if errors.len() < 50 {
+                            errors.push(format!("{spec}: {e:#}"));
+                        }
+                    }
+                }
+            }
+            Ok(ok_json(json!({
+                "output_dir": out.display().to_string(),
+                "ytds_matched": jobs.len(),
+                "ytds_exported": ytds,
+                "textures_written": textures,
+                "per_folder": per_folder,
+                "errors": errors,
             })))
         })
         .await
