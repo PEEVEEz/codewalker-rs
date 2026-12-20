@@ -203,7 +203,21 @@ impl Renderer {
         overlay: &WidgetOverlay,
     ) -> u32 {
         let nl = overlay.lines.len() - overlay.lines.len() % 2;
-        let nt = overlay.triangles.len() - overlay.triangles.len() % 3;
+        // ribbons (thick lines, plane handles) go in front of the triangles: drawn after the
+        // lines, under the arrow heads
+        let nr = overlay.ribbons.len() - overlay.ribbons.len() % 3;
+        let tris: Vec<WidgetVertex>;
+        let triangles: &[WidgetVertex] = if nr == 0 {
+            &overlay.triangles
+        } else {
+            tris = overlay.ribbons[..nr]
+                .iter()
+                .chain(overlay.triangles.iter())
+                .copied()
+                .collect();
+            &tris
+        };
+        let nt = triangles.len() - triangles.len() % 3;
         if nl == 0 && nt == 0 {
             return 0;
         }
@@ -223,7 +237,7 @@ impl Renderer {
         let have_t = w.triangles.write(
             &self.device,
             &self.queue,
-            bytemuck::cast_slice(&overlay.triangles[..nt]),
+            bytemuck::cast_slice(&triangles[..nt]),
         );
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cw widget"),

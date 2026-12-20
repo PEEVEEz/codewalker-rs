@@ -93,6 +93,9 @@ pub struct WidgetOverlay {
     pub lines: Vec<WidgetVertex>,
     /// Triangle list, alpha blended.
     pub triangles: Vec<WidgetVertex>,
+    /// Triangle list drawn after the lines and before [`Self::triangles`]: the thick versions
+    /// of the lines and the faint plane handles.
+    pub ribbons: Vec<WidgetVertex>,
     /// Test against the widget's own depth (position and scale widgets); the rotation widget draws
     /// without depth test.
     pub depth_test: bool,
@@ -103,12 +106,13 @@ impl WidgetOverlay {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.triangles.clear();
+        self.ribbons.clear();
         self.depth_test = false;
     }
 
     /// True when there is nothing to draw.
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.triangles.is_empty()
+        self.lines.is_empty() && self.triangles.is_empty() && self.ribbons.is_empty()
     }
 }
 

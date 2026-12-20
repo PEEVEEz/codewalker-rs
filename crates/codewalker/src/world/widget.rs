@@ -876,6 +876,8 @@ impl TransformWidget {
         let mut g = Geom {
             out: &mut scene.widget,
             origin: self.position,
+            cam: -camrel,
+            half_width: view.world_size(LINE_WIDTH_PX * 0.5, dist),
         };
         match self.mode {
             WidgetMode::Default => {
@@ -929,6 +931,17 @@ const AXIS_COLOURS: [Rgba; 3] = [RED, GREEN, BLUE];
 const SIDE_AX1: [WidgetAxis; 3] = [WidgetAxis::Y, WidgetAxis::Z, WidgetAxis::X];
 const SIDE_AX2: [WidgetAxis; 3] = [WidgetAxis::Z, WidgetAxis::X, WidgetAxis::Y];
 
+/// Width of the widget's lines on screen (CodeWalker draws 1 px lines, easy to lose against a
+/// busy background).
+const LINE_WIDTH_PX: f32 = 3.0;
+/// Alpha of the plane handles while not hovered.
+const PLANE_ALPHA: f32 = 0.22;
+
+/// The axis colour at `alpha`.
+fn faint(c: Rgba, alpha: f32) -> Rgba {
+    [c[0], c[1], c[2], alpha]
+}
+
 /// `colour * 0.5` with alpha 1.
 fn dark(c: Rgba) -> Rgba {
     [c[0] * 0.5, c[1] * 0.5, c[2] * 0.5, 1.0]
@@ -938,6 +951,10 @@ fn dark(c: Rgba) -> Rgba {
 struct Geom<'a> {
     out: &'a mut WidgetOverlay,
     origin: Vec3,
+    /// Camera position relative to `origin`.
+    cam: Vec3,
+    /// Half the line width in world units at the widget's distance.
+    half_width: f32,
 }
 
 impl Geom<'_> {
@@ -953,6 +970,35 @@ impl Geom<'_> {
         let (va, vb) = (self.v(a, ca), self.v(b, cb));
         self.out.lines.push(va);
         self.out.lines.push(vb);
+        self.ribbon(a, ca, b, cb, (1.0, 1.0));
+    }
+
+    /// The thick version of a line: a quad facing the camera, `LINE_WIDTH_PX` wide, with the
+    /// cull values of its two ends.
+    fn ribbon(&mut self, a: Vec3, ca: Rgba, b: Vec3, cb: Rgba, cull: (f32, f32)) {
+        let mid = (a + b) * 0.5;
+        let side = (b - a).cross(mid - self.cam).normalize_or_zero() * self.half_width;
+        if side == Vec3::ZERO {
+            return;
+        }
+        let v = |g: &Self, p: Vec3, c: Rgba, cl: f32| {
+            let mut x = g.v(p, c);
+            x.cull = cl;
+            x
+        };
+        let a0 = v(self, a - side, ca, cull.0);
+        let a1 = v(self, a + side, ca, cull.0);
+        let b0 = v(self, b - side, cb, cull.1);
+        let b1 = v(self, b + side, cb, cull.1);
+        self.out.ribbons.extend([a0, a1, b1, a0, b1, b0]);
+    }
+
+    /// A flat quad in the ribbon list (plane handles).
+    fn quad(&mut self, p: [Vec3; 4], c: Rgba) {
+        let v = p.map(|x| self.v(x, c));
+        self.out
+            .ribbons
+            .extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
     }
 
     fn tri(&mut self, p: [Vec3; 3], c: [Rgba; 3]) {
@@ -1000,7 +1046,7 @@ impl Geom<'_> {
         let sideval = 0.4 * size;
         let arrowstart = size;
         let arrowend = 1.33 * size;
-        let arrowrad = 0.06 * size;
+        let arrowrad = 0.085 * size;
         let (hexx, hexy) = (0.5f32, 0.866_025_4_f32);
         let arrowv = [
             Vec2::new(-1.0, 0.0),
@@ -1034,6 +1080,20 @@ impl Geom<'_> {
             self.line(ax, ax + s2, sc2);
             // main axis line after the side lines, to be on top
             self.line(axes[i] * linestart, axes[i] * lineend, axcol);
+        }
+
+        // plane handles: faint squares in the colour of the plane's normal axis, so the grab
+        // areas can be seen before hovering (the hovered one is drawn yellow below)
+        for i in 0..3 {
+            let n = (i + 1) % 3;
+            if selax.any(axis_bit(i)) && selax.any(axis_bit(n)) && selax != WidgetAxis::XYZ {
+                continue;
+            }
+            let (a, b) = (axes[i] * sideval, axes[n] * sideval);
+            self.quad(
+                [Vec3::ZERO, a, a + b, b],
+                faint(AXIS_COLOURS[(i + 2) % 3], PLANE_ALPHA),
+            );
         }
 
         // triangles
@@ -1120,7 +1180,7 @@ impl Geom<'_> {
     fn arc(&mut self, camrel: Vec3, axis1: Vec3, axis2: Vec3, size: f32, c: Rgba, cull_back: bool) {
         const SEGS: usize = 40;
         let scale = std::f32::consts::TAU / SEGS as f32;
-        let mut prev: Option<WidgetVertex> = None;
+        let mut prev: Option<(WidgetVertex, Vec3)> = None;
         for id in 0..=SEGS {
             let a = id as f32 * scale;
             let off = (axis1 * a.sin() + axis2 * a.cos()) * size;
@@ -1128,11 +1188,12 @@ impl Geom<'_> {
             if cull_back {
                 v.cull = (camrel.length() - (camrel + off).length()) / size.max(1e-6);
             }
-            if let Some(p) = prev {
+            if let Some((p, poff)) = prev {
                 self.out.lines.push(p);
                 self.out.lines.push(v);
+                self.ribbon(poff, c, off, c, (p.cull, v.cull));
             }
-            prev = Some(v);
+            prev = Some((v, off));
         }
     }
 
@@ -1147,7 +1208,7 @@ impl Geom<'_> {
         let outertri = size;
         let cubestart = 1.28 * size;
         let cubeend = 1.33 * size;
-        let cubesize = 0.025 * size;
+        let cubesize = 0.045 * size;
 
         for i in 0..3 {
             let axsel = selax.any(axis_bit(i));
@@ -1167,6 +1228,18 @@ impl Geom<'_> {
             self.line(outera, outer2, trincol);
             // main axis line after the others, to be on top
             self.line(Vec3::ZERO, axes[i] * lineend, axcol);
+        }
+
+        // plane handles: the strips between the inner and outer triangle lines
+        for i in 0..3 {
+            if selax.any(axis_bit(i)) && selax.any(SIDE_AX1[i]) {
+                continue;
+            }
+            let (a, b) = (axes[i], sides1[i]);
+            self.quad(
+                [a * innertri, a * outertri, b * outertri, b * innertri],
+                faint(AXIS_COLOURS[(i + 2) % 3], PLANE_ALPHA),
+            );
         }
 
         for i in 0..3 {
@@ -1532,8 +1605,8 @@ mod tests {
         assert_eq!(t[0].color, [1.0, 0.0, 0.0, 1.0]);
         assert!(near(t[3].position, Vec3::new(0.9, 0.0, 0.0)));
         assert_eq!(t[3].color, [0.5, 0.0, 0.0, 1.0]);
-        // first base vertex: (-1, 0) * arrowrad (0.054) on (sides1 * y, sides2 * x) = -z
-        assert!(near(t[1].position, Vec3::new(0.9, 0.0, -0.054)));
+        // first base vertex: (-1, 0) * arrowrad (0.085 * 0.9) on (sides1 * y, sides2 * x) = -z
+        assert!(near(t[1].position, Vec3::new(0.9, 0.0, -0.0765)));
         assert!(s.widget.depth_test);
     }
 
@@ -1655,6 +1728,49 @@ mod tests {
                 .step_by(10)
                 .all(|v| v.color == [1.0, 1.0, 0.0, 1.0])
         );
+    }
+
+    #[test]
+    fn lines_get_thick_ribbons_and_planes_faint_handles() {
+        // LINE_WIDTH_PX = 3 px = 0.03 m at 10 m; lines pointing at the camera (-y) get none
+        let (_, s) = drawn(WidgetMode::Position, |_| {});
+        let r = &s.widget.ribbons;
+        assert_eq!(r.len() % 6, 0);
+        let quads: Vec<&[WidgetVertex]> = r.chunks(6).collect();
+        // the x axis line (0.18..0.9 along x): a red quad 0.03 m wide along z
+        let x_axis = quads
+            .iter()
+            .find(|q| {
+                q[0].color == RED
+                    && q.iter().any(|v| (v.position[0] - 0.18).abs() < 1e-4)
+                    && q.iter().any(|v| (v.position[0] - 0.9).abs() < 1e-4)
+            })
+            .expect("x axis ribbon");
+        assert!(x_axis.iter().any(|v| (v.position[2] - 0.015).abs() < 1e-4));
+        assert!(x_axis.iter().any(|v| (v.position[2] + 0.015).abs() < 1e-4));
+        // 3 faint plane handles; the xy one is blue (the colour of its normal, z)
+        let planes: Vec<_> = quads
+            .iter()
+            .filter(|q| q[0].color[3] == PLANE_ALPHA)
+            .collect();
+        assert_eq!(planes.len(), 3);
+        assert!(planes.iter().any(|q| {
+            q[0].color == faint(BLUE, PLANE_ALPHA)
+                && q.iter()
+                    .any(|v| near(v.position, Vec3::new(0.36, 0.36, 0.0)))
+        }));
+        // hovering xy replaces its faint handle by the yellow one
+        let (_, s) = drawn(WidgetMode::Position, |w| w.pos.moused_axis = WidgetAxis::XY);
+        let n = s
+            .widget
+            .ribbons
+            .chunks(6)
+            .filter(|q| q[0].color[3] == PLANE_ALPHA)
+            .count();
+        assert_eq!(n, 2);
+        // the rotation arcs keep their cull values on the ribbons
+        let (_, s) = drawn(WidgetMode::Rotation, |_| {});
+        assert!(s.widget.ribbons.iter().any(|v| v.cull < -0.18));
     }
 
     #[test]
