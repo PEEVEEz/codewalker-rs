@@ -78,6 +78,48 @@ pub fn vec4_edit(ui: &mut egui::Ui, v: &mut Vec4) -> bool {
 }
 
 /// Text field with persistent buffer keyed by `id`, resynced when `current` changes outside.
+/// Right-click menu of a text field (the WinForms `TextBox` one): copy the selection (or the
+/// whole text), paste over it, select all.
+fn text_context_menu(r: &egui::Response, text: &str) {
+    r.context_menu(|ui| {
+        let ctx = ui.ctx().clone();
+        let mut state = egui::TextEdit::load_state(&ctx, r.id).unwrap_or_default();
+        let sel = state
+            .cursor
+            .char_range()
+            .filter(|c| !c.is_empty())
+            .map(|c| {
+                let [a, b] = c.sorted_cursors();
+                text.chars()
+                    .skip(a.index.into())
+                    .take((b.index - a.index).into())
+                    .collect::<String>()
+            });
+        if ui.button("Copy").clicked() {
+            ctx.copy_text(sel.unwrap_or_else(|| text.to_string()));
+            ui.close();
+        }
+        if ui.button("Paste").clicked() {
+            // the paste arrives as an input event for the focused field
+            ctx.memory_mut(|m| m.request_focus(r.id));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.close();
+        }
+        if ui.button("Select All").clicked() {
+            let n = text.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+            state.store(&ctx, r.id);
+            ctx.memory_mut(|m| m.request_focus(r.id));
+            ui.close();
+        }
+    });
+}
+
 fn buffered_text(ui: &mut egui::Ui, id: egui::Id, current: &str, width: f32) -> Option<String> {
     let key_text = id.with("text");
     let key_src = id.with("src");
@@ -93,6 +135,7 @@ fn buffered_text(ui: &mut egui::Ui, id: egui::Id, current: &str, width: f32) -> 
         text = current.to_string();
     }
     let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(width));
+    text_context_menu(&r, &text);
     let changed = r.changed();
     ui.data_mut(|d| {
         d.insert_temp(key_text, text.clone());

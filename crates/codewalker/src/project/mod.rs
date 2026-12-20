@@ -70,6 +70,9 @@ pub struct ProjectOptions {
     pub auto_calc_extents: bool,
     /// "Display Entity Indexes".
     pub display_entity_indexes: bool,
+    /// "Separate Window": the project window is a window of its own that can be moved outside
+    /// the main window (as CodeWalker's ProjectForm), instead of a panel inside it.
+    pub separate_window: bool,
 }
 
 impl Default for ProjectOptions {
@@ -80,6 +83,7 @@ impl Default for ProjectOptions {
             auto_calc_flags: true,
             auto_calc_extents: true,
             display_entity_indexes: false,
+            separate_window: true,
         }
     }
 }
@@ -1555,19 +1559,43 @@ impl ProjectWindow {
                 None => "Project - CodeWalker".to_string(),
             };
             let mut actions = Vec::new();
-            egui::Window::new(title)
-                .id(egui::Id::unique("cw_project_window"))
-                .open(&mut open)
-                .default_size([980.0, 640.0])
-                .min_size([420.0, 260.0])
-                .resizable(true)
-                .constrain(true)
-                .show(ctx, |ui| self.ui(ui, &mut actions, toasts));
+            if self.options.separate_window && !ctx.embed_viewports() {
+                // a native window of its own (an egui viewport), drawn in the same frame
+                let builder = egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([980.0, 640.0])
+                    .with_min_inner_size([420.0, 260.0]);
+                ctx.show_viewport_immediate(
+                    egui::ViewportId::from_hash_of("cw_project_window"),
+                    builder,
+                    |ui, _class| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            self.ui(ui, &mut actions, toasts);
+                        });
+                        let vctx = ui.ctx().clone();
+                        if vctx.input(|i| i.viewport().close_requested()) {
+                            open = false;
+                        }
+                        if vctx.memory(|m| m.focused().is_none()) {
+                            self.shortcuts(&vctx, toasts);
+                        }
+                    },
+                );
+            } else {
+                egui::Window::new(title)
+                    .id(egui::Id::unique("cw_project_window"))
+                    .open(&mut open)
+                    .default_size([980.0, 640.0])
+                    .min_size([420.0, 260.0])
+                    .resizable(true)
+                    .constrain(true)
+                    .show(ctx, |ui| self.ui(ui, &mut actions, toasts));
+                if ctx.memory(|m| m.focused().is_none()) {
+                    self.shortcuts(ctx, toasts);
+                }
+            }
             self.open = open;
             self.handle_actions(actions, world);
-            if ctx.memory(|m| m.focused().is_none()) {
-                self.shortcuts(ctx, toasts);
-            }
         }
         if self.dirty {
             self.dirty = false;
@@ -1589,6 +1617,10 @@ impl ProjectWindow {
 
     fn shortcuts(&mut self, ctx: &egui::Context, toasts: &mut Toasts) {
         use egui::{Key, Modifiers};
+        // a focused text field owns the keyboard: its own copy / paste / undo, not the project's
+        if ctx.text_edit_focused() {
+            return;
+        }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         if pressed(Modifiers::COMMAND, Key::Z) {
             self.undo_redo(false);
@@ -1856,6 +1888,9 @@ impl ProjectWindow {
                 ui.checkbox(&mut o.auto_calc_extents, "Auto Calculate Ymap Extents");
                 ui.separator();
                 ui.checkbox(&mut o.display_entity_indexes, "Display Entity Indexes");
+                ui.separator();
+                ui.checkbox(&mut o.separate_window, "Separate Window")
+                    .on_hover_text("A window of its own that can be moved outside the main window");
                 if c {
                     self.dirty = true;
                 }
