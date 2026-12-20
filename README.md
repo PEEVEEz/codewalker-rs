@@ -204,6 +204,7 @@ placement index at startup, `--lazy` to open the game on the first call instead,
 | `find_files` | Glob or substring search over every archive path, filtered by extension |
 | `list_dir` | Browse a directory or nested archive |
 | `file_info` | Summary of a model, texture dictionary, collision file, archive and more |
+| `model_info` | A model's structure as JSON: drawables (fragment main, cloth, array), bones with their default-pose positions, shaders with textures and parameters, and per LOD every model and geometry (bone, placed offset, vertex layout, bounds, vertex colour values such as tint palette columns). Takes an archetype name or any model file name |
 | `meta_to_xml` | YMAP, YTYP, YMT, `.meta`, PSO and RBF to XML, returned in parts |
 | `export_xml` | YDR, YDD, YFT, YTD or YBN to CodeWalker XML with DDS textures, ready for Sollumz |
 | `export_textures` | Textures of many YTDs at once (a pattern, a list or a JSON file of paths) as DDS, grouped by folder |

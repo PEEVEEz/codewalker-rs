@@ -5,6 +5,7 @@
 //! stdout carries the protocol, so all logging goes to stderr.
 
 mod game;
+mod model;
 mod server;
 
 use std::path::PathBuf;

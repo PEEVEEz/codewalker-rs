@@ -113,6 +113,24 @@ pub struct FindFilesArgs {
     pub offset: Option<usize>,
     /// Max results (default 50, max 500).
     pub limit: Option<usize>,
+    /// Write every matching path (one per line, no paging) to this disk file instead and return
+    /// only the count. For big searches whose results are processed by a script.
+    pub out_file: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ExportXmlBatchArgs {
+    /// Disk path of a JSON file holding an array of export_xml jobs:
+    /// `[{"path": "...ydd", "output_dir": "C:\\...", "extra_ytds": ["...ytd"]}, ...]`.
+    pub jobs_file: String,
+}
+
+#[derive(Deserialize)]
+struct ExportJob {
+    path: String,
+    output_dir: String,
+    #[serde(default)]
+    extra_ytds: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -220,6 +238,21 @@ pub struct NameArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ModelInfoArgs {
+    /// Archetype name (`prop_parasol_01_c`), model file name (any of .ydr / .yft / .ydd: the
+    /// archetype finds its real file), archive path or disk path.
+    pub name: String,
+    /// LODs listed in full: `high` (default), `med`, `low`, `vlow` or `all`. The others get counts.
+    pub lod: Option<String>,
+    /// Drawable of a YDD, by name or index (default: the archetype's, else the first).
+    pub drawable: Option<String>,
+    /// List the skeleton's bones with their placed positions (default true).
+    pub bones: Option<bool>,
+    /// Include every shader parameter value, not only the textures (default true).
+    pub params: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct PlacementArgs {
     /// Archetype name. Substring match unless `exact` is true (e.g. `prop_atm` finds
     /// prop_atm_01, prop_atm_02, prop_atm_03).
@@ -310,7 +343,7 @@ fn parse_hash(s: &str) -> Option<u32> {
 }
 
 /// Name -> hash, accepting hex hashes too.
-fn name_hash(s: &str) -> u32 {
+pub(crate) fn name_hash(s: &str) -> u32 {
     let t = s.trim();
     if (t.starts_with("0x") || t.starts_with("0X"))
         && let Some(h) = parse_hash(t)
@@ -359,6 +392,51 @@ fn round2(v: f32) -> f32 {
 
 fn is_hd(p: &Placement) -> bool {
     p.lod_level == 0 || p.lod_level == cw_meta::ymap::LODTYPE_ORPHAN_HD
+}
+
+fn export_xml_one(g: &Loaded, a: &ExportXmlArgs) -> anyhow::Result<Value> {
+    let out = std::path::PathBuf::from(&a.output_dir);
+    if !out.is_absolute() {
+        anyhow::bail!("output_dir must be an absolute path");
+    }
+    let input = load(g, &a.path)?;
+    let raw = input.resource()?;
+    let stem = input.stem().to_string();
+    let tex_dir = out.join(&stem);
+    std::fs::create_dir_all(&tex_dir)?;
+    let xml = cw_resource::xml::export(&input.ext, raw, Some(&tex_dir))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", input.name))?;
+    let xml_path = out.join(format!("{}.xml", input.name));
+    std::fs::write(&xml_path, &xml)?;
+    let mut extra = Vec::new();
+    for y in &a.extra_ytds {
+        let spec = if y.to_lowercase().ends_with(".ytd") || y.contains(['\\', '/']) {
+            y.clone()
+        } else {
+            format!("{y}.ytd")
+        };
+        let yi = load(g, &spec)?;
+        let tex = collect_textures(&yi)?;
+        let (n, errs) =
+            cw_cli::export::export_textures(&tex, &tex_dir, cw_cli::export::TexFormat::Dds)?;
+        extra.push(json!({
+            "ytd": yi.game_path.clone().unwrap_or(yi.name.clone()),
+            "textures": tex.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            "written": n,
+            "errors": errs,
+        }));
+    }
+    let files: Vec<String> = std::fs::read_dir(&tex_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    Ok(json!({
+        "xml": xml_path.display().to_string(),
+        "texture_dir": tex_dir.display().to_string(),
+        "texture_files": files,
+        "extra_ytds": extra,
+        "xml_bytes": xml.len(),
+    }))
 }
 
 #[tool_router]
@@ -433,6 +511,21 @@ impl CwServer {
                 })
                 .map(|e| row_for(&e).into())
                 .collect();
+            if let Some(f) = &a.out_file {
+                let paths: Vec<String> = g
+                    .mgr
+                    .iter_entries()
+                    .filter(|e| {
+                        let en = e.entry();
+                        en.is_file()
+                            && ext.as_deref().is_none_or(|x| en.path.ends_with(x))
+                            && pat.matches(&en.path)
+                    })
+                    .map(|e| e.entry().path.clone())
+                    .collect();
+                std::fs::write(f, paths.join("\n"))?;
+                return Ok(ok_json(json!({ "out_file": f, "total": paths.len() })));
+            }
             Ok(ok_json(page(&rows, a.offset, a.limit)))
         })
         .await
@@ -539,52 +632,39 @@ impl CwServer {
             Ok(g) => g,
             Err(e) => return tool_err(e),
         };
+        blocking(move || export_xml_one(&g, &a).map(ok_json)).await
+    }
+
+    #[tool(
+        description = "Run many export_xml jobs from one JSON file (path, output_dir, extra_ytds per job), e.g. every model of a clothing category. Returns counts and the first errors, not the per-job details."
+    )]
+    async fn export_xml_batch(&self, Parameters(a): Parameters<ExportXmlBatchArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
         blocking(move || {
-            let out = std::path::PathBuf::from(&a.output_dir);
-            if !out.is_absolute() {
-                anyhow::bail!("output_dir must be an absolute path");
-            }
-            let input = load(&g, &a.path)?;
-            let raw = input.resource()?;
-            let stem = input.stem().to_string();
-            let tex_dir = out.join(&stem);
-            std::fs::create_dir_all(&tex_dir)?;
-            let xml = cw_resource::xml::export(&input.ext, raw, Some(&tex_dir))
-                .map_err(|e| anyhow::anyhow!("{}: {e}", input.name))?;
-            let xml_path = out.join(format!("{}.xml", input.name));
-            std::fs::write(&xml_path, &xml)?;
-            let mut extra = Vec::new();
-            for y in &a.extra_ytds {
-                let spec = if y.to_lowercase().ends_with(".ytd") || y.contains(['\\', '/']) {
-                    y.clone()
-                } else {
-                    format!("{y}.ytd")
+            let txt = std::fs::read_to_string(&a.jobs_file)?;
+            let jobs: Vec<ExportJob> = serde_json::from_str(&txt)?;
+            let (mut ok, mut errors) = (0usize, Vec::<String>::new());
+            for j in &jobs {
+                let args = ExportXmlArgs {
+                    path: j.path.clone(),
+                    output_dir: j.output_dir.clone(),
+                    extra_ytds: j.extra_ytds.clone(),
                 };
-                let yi = load(&g, &spec)?;
-                let tex = collect_textures(&yi)?;
-                let (n, errs) = cw_cli::export::export_textures(
-                    &tex,
-                    &tex_dir,
-                    cw_cli::export::TexFormat::Dds,
-                )?;
-                extra.push(json!({
-                    "ytd": yi.game_path.clone().unwrap_or(yi.name.clone()),
-                    "textures": tex.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
-                    "written": n,
-                    "errors": errs,
-                }));
+                match export_xml_one(&g, &args) {
+                    Ok(_) => ok += 1,
+                    Err(e) => {
+                        if errors.len() < 50 {
+                            errors.push(format!("{}: {e:#}", j.path));
+                        }
+                    }
+                }
             }
-            let files: Vec<String> = std::fs::read_dir(&tex_dir)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect();
-            Ok(ok_json(json!({
-                "xml": xml_path.display().to_string(),
-                "texture_dir": tex_dir.display().to_string(),
-                "texture_files": files,
-                "extra_ytds": extra,
-                "xml_bytes": xml.len(),
-            })))
+            Ok(ok_json(
+                json!({ "jobs": jobs.len(), "exported": ok, "errors": errors }),
+            ))
         })
         .await
     }
@@ -952,6 +1032,30 @@ impl CwServer {
                 });
             }
             Ok(ok_json(v))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Structure of a model (YDR / YFT / YDD) without exporting it: drawables (a fragment's main, cloth and array drawables), skeleton bones with their default-pose positions, shaders with textures and parameters, embedded textures, and per LOD every model (bone, skinned, offset it is placed at) and geometry (shader, vertex / triangle counts, vertex layout, local and placed bounds, vertex colour channel values such as tint palette columns, blend indices used). Takes an archetype name or any model file name."
+    )]
+    async fn model_info(&self, Parameters(a): Parameters<ModelInfoArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        blocking(move || {
+            let lod = a.lod.unwrap_or_else(|| "high".into()).to_lowercase();
+            if !matches!(lod.as_str(), "high" | "med" | "low" | "vlow" | "all") {
+                anyhow::bail!("lod must be high, med, low, vlow or all");
+            }
+            let o = crate::model::Opts {
+                lod,
+                drawable: a.drawable,
+                bones: a.bones.unwrap_or(true),
+                params: a.params.unwrap_or(true),
+            };
+            crate::model::model_info(&g, &a.name, &o).map(ok_json)
         })
         .await
     }
