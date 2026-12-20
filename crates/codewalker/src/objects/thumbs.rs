@@ -552,7 +552,7 @@ pub fn draw_content(
     renderer.render(target, &cam, &up.scene, opts);
     let mut px = renderer.read_pixels(target);
     up.free(renderer);
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
     Some(px)
@@ -566,7 +566,9 @@ pub fn picture_path(root: &std::path::Path, hash: u32) -> PathBuf {
 /// Save an opaque RGBA picture of [`THUMB_W`] x [`THUMB_H`] pixels as JPEG now.
 pub fn write_jpeg(path: &std::path::Path, rgba: &[u8]) -> Result<(), String> {
     let rgb: Vec<u8> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
     let buf = image::RgbImage::from_raw(THUMB_W, THUMB_H, rgb).ok_or("bad picture size")?;
@@ -715,7 +717,9 @@ fn trim_disk(root: &std::path::Path, limit: u64) -> DiskStats {
 fn save_jpeg(path: PathBuf, rgba: Vec<u8>, stats: Arc<Mutex<Option<DiskStats>>>) {
     rayon::spawn(move || {
         let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let Some(buf) = image::RgbImage::from_raw(THUMB_W, THUMB_H, rgb) else {
