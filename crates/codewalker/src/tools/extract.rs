@@ -431,7 +431,7 @@ impl ExtractTool {
                 }
                 let cs: Vec<char> = txt.chars().collect();
                 let mut bytes = Vec::new();
-                for pair in cs.chunks_exact(2) {
+                for pair in cs.as_chunks::<2>().0 {
                     if !pair.iter().all(|c| c.is_ascii_hexdigit()) {
                         message("Binary search", "Please enter a valid hex string.");
                         return;
