@@ -392,13 +392,67 @@ fn convert_world_drawable_ex(
     } else {
         materials::proxy_geometries(base)
     };
+    // a fragment's cloth drawable (`FragType.DrawableCloth`) is drawn after the main one like
+    // CodeWalker's `RenderDrawable`: the full canopy / awning (a parasol's main drawable has
+    // its own small top canopy, both are drawn)
+    let cloth = match dr {
+        DrawableRef::Frag(f) => f.drawable_cloth.as_ref().filter(|c| {
+            c.base
+                .models_for_lod(crate::convert::LODS[0])
+                .iter()
+                .any(|m| !m.geometries.is_empty())
+        }),
+        _ => None,
+    };
     let keep = |g: &cw_resource::drawable::DrawableGeometry| {
         !proxies.contains(&(g as *const _ as usize))
             && !shader_for(g).is_some_and(|sh| materials::shader_not_drawn(&shader_name(sh)))
     };
+    // rigid models bound to a bone sit at that bone (`Renderable.Init` model transforms): the
+    // fragment's default pose, else the skeleton's transformations
+    let pose: Vec<glam::Mat4> = match dr {
+        DrawableRef::Frag(f) => f
+            .bone_transforms
+            .as_ref()
+            .map(|b| {
+                b.items
+                    .iter()
+                    .map(crate::viewers::vehicles::pose_matrix)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let bake = |conv: &mut crate::convert::ConvertedDrawable,
+                b: &cw_resource::drawable::DrawableBase,
+                lod: usize| {
+        if let Some(sk) = &b.skeleton
+            && (!pose.is_empty() || !sk.transformations.is_empty())
+        {
+            conv.bake_model_transforms(lod, &|skin, bi| {
+                if skin {
+                    glam::Mat4::IDENTITY
+                } else {
+                    crate::viewers::vehicles::model_bone_transform(sk, &pose, bi)
+                }
+            });
+        }
+    };
     let mut conv = convert_drawable_filtered("", base, &shader_for, &mut tex, Some(0), &keep);
     let lod = conv.best_lod(0).ok_or("drawable has no models")?;
-    let model = conv.take_model_input(lod);
+    bake(&mut conv, base, lod);
+    let mut model = conv.take_model_input(lod);
+    let main_meshes = model.meshes.len();
+    let mut cloth_lod = None;
+    if let Some(c) = cloth {
+        let mut cc =
+            convert_drawable_filtered("", &c.base, &shader_for, &mut tex, Some(lod), &keep);
+        if let Some(cl) = cc.best_lod(lod) {
+            bake(&mut cc, &c.base, cl);
+            model.meshes.extend(cc.take_model_input(cl).meshes);
+            cloth_lod = Some(cl);
+        }
+    }
     // nothing left to draw is a valid (empty) model, like a CodeWalker renderable whose models are
     // all filtered out; only geometries that are kept but cannot be decoded are a failure
     let kept = base
@@ -413,10 +467,14 @@ fn convert_world_drawable_ex(
         ));
     }
     let (ex, mex) = if extras {
-        (
-            render_extras::build_extras(dr),
-            render_extras::mesh_extras(base, lod, model.meshes.len(), &keep),
-        )
+        (render_extras::build_extras(dr), {
+            let mut m = render_extras::mesh_extras(base, lod, main_meshes, &keep);
+            if let (Some(c), Some(cl)) = (cloth, cloth_lod) {
+                let rest = model.meshes.len() - main_meshes;
+                m.extend(render_extras::mesh_extras(&c.base, cl, rest, &keep));
+            }
+            m
+        })
     } else {
         (None, Vec::new())
     };

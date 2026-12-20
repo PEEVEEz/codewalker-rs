@@ -251,7 +251,7 @@ pub fn frag_child_transform(
 
 /// A `Matrix3_s` of the fragment's `BoneTransforms` (three rows) as a matrix
 /// (`Renderable.Init`: `new Matrix(r1.X, r2.X, r3.X, 0, ...)`).
-fn pose_matrix(r: &[glam::Vec4; 3]) -> Mat4 {
+pub(crate) fn pose_matrix(r: &[glam::Vec4; 3]) -> Mat4 {
     Mat4::from_cols(
         glam::Vec4::new(r[0].x, r[1].x, r[2].x, 0.0),
         glam::Vec4::new(r[0].y, r[1].y, r[2].y, 0.0),
@@ -263,7 +263,11 @@ fn pose_matrix(r: &[glam::Vec4; 3]) -> Mat4 {
 /// The transform of a rigid (not skinned) model bound to bone `bi` of `sk`
 /// (`Renderable.Init`): the fragment's default pose (`BoneTransforms`) when it has one, else
 /// the skeleton's transformations multiplied by their parents'.
-fn model_bone_transform(sk: &cw_resource::drawable::Skeleton, pose: &[Mat4], bi: usize) -> Mat4 {
+pub(crate) fn model_bone_transform(
+    sk: &cw_resource::drawable::Skeleton,
+    pose: &[Mat4],
+    bi: usize,
+) -> Mat4 {
     let t = &sk.transformations;
     if !pose.is_empty() {
         // modeltransforms = Transformations (or a new array) with the pose in its first entries

@@ -33,7 +33,7 @@ use cw_resource::frag::{FragDrawableSource, FragType};
 use cw_resource::shader::{ShaderFx, ShaderGroup, ShaderParamValue};
 use cw_resource::texture::{Texture, TextureDictionary, TextureFormat};
 use cw_resource::vertex::MeshData;
-use glam::{Vec3, Vec4Swizzles};
+use glam::{Mat4, Vec3, Vec4Swizzles};
 
 /// The four LODs in order.
 pub const LODS: [Lod; 4] = [Lod::High, Lod::Med, Lod::Low, Lod::VLow];
@@ -782,6 +782,28 @@ impl ConvertedDrawable {
         (want..4).chain(0..want).find(|&i| !self.lods[i].is_empty())
     }
 
+    /// Bake the model transforms of a LOD into its vertices (`RenderableModel.Transform` of
+    /// CodeWalker's `Renderable.Init`): `per_model(is_skin, bone_index)` gives each model's
+    /// matrix, identity matrices are skipped. For drawables drawn as one instance (the world view),
+    /// whose rigid models sit at their bone (a parasol's pole and canopy, a portaloo door).
+    pub fn bake_model_transforms(&mut self, lod: usize, per_model: &dyn Fn(bool, usize) -> Mat4) {
+        for m in &mut self.lods[lod] {
+            let t = per_model(m.is_skin, m.bone_index as usize);
+            if t == Mat4::IDENTITY || !t.is_finite() {
+                continue;
+            }
+            let n = glam::Mat3::from_mat4(t).inverse().transpose();
+            for g in &mut m.geometries {
+                for p in &mut g.mesh.positions {
+                    *p = t.transform_point3(*p);
+                }
+                for v in &mut g.mesh.normals {
+                    *v = (n * *v).normalize_or(*v);
+                }
+            }
+        }
+    }
+
     /// Move all meshes of a LOD into one [`ModelInput`].
     pub fn take_model_input(&mut self, lod: usize) -> ModelInput {
         ModelInput {
@@ -1221,5 +1243,65 @@ mod tests {
         let di = texture_input(&b, None, false).unwrap();
         assert_eq!(di.format, TexFormat::Rgba8);
         let _ = Vec4::ZERO;
+    }
+}
+
+#[cfg(test)]
+mod model_transform_tests {
+    use super::*;
+
+    fn model(bone: u8, skin: bool) -> ConvertedModel {
+        ConvertedModel {
+            geometries: vec![ConvertedGeometry {
+                mesh: MeshInput {
+                    positions: vec![Vec3::new(0.0, 0.0, -0.5)],
+                    normals: vec![Vec3::X],
+                    ..Default::default()
+                },
+                info: GeometryInfo::default(),
+                shader: None,
+                paint_uv1: Vec::new(),
+            }],
+            render_mask: 255,
+            bone_index: bone,
+            is_skin: skin,
+        }
+    }
+
+    #[test]
+    fn rigid_models_move_to_their_bone() {
+        let mut d = ConvertedDrawable {
+            name: String::new(),
+            lods: [
+                vec![model(0, false), model(1, false), model(1, true)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            skeleton_lines: Vec::new(),
+            bone_count: 2,
+            bbox: (Vec3::ZERO, Vec3::ZERO),
+            lod_dists: [0.0; 4],
+            skeleton: None,
+        };
+        // bone 1: the parasol pole, 1.07 up and turned 90° about Z
+        let pole = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Vec3::new(0.0, 0.0, 1.072),
+        );
+        d.bake_model_transforms(0, &|skin, bi| {
+            if skin || bi == 0 {
+                Mat4::IDENTITY
+            } else {
+                pole
+            }
+        });
+        let at = |m: usize| d.lods[0][m].geometries[0].mesh.positions[0];
+        let nrm = |m: usize| d.lods[0][m].geometries[0].mesh.normals[0];
+        assert_eq!(at(0), Vec3::new(0.0, 0.0, -0.5));
+        assert!((at(1) - Vec3::new(0.0, 0.0, 0.572)).length() < 1e-5);
+        assert!((nrm(1) - Vec3::Y).length() < 1e-5);
+        // skin meshes stay in their bind pose
+        assert_eq!(at(2), Vec3::new(0.0, 0.0, -0.5));
     }
 }
