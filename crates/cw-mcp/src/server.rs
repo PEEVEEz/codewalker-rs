@@ -151,7 +151,8 @@ pub struct ListDirArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct PathArgs {
     /// Full archive path (`x64c.rpf\levels\gta5\props\...\prop_atm_01.ydr`), a bare file name
-    /// (`prop_atm_01.ydr`, resolved the way the game would), or a file on disk.
+    /// (`prop_atm_01.ydr`, resolved the way the game would), a file on disk, or an archetype /
+    /// vehicle / ped name (`prop_atm_01`, `adder`) for its model file.
     pub path: String,
 }
 
@@ -167,7 +168,8 @@ pub struct XmlArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ExportXmlArgs {
-    /// YDR / YDD / YFT / YTD / YBN to export: archive path, bare name or disk path.
+    /// YDR / YDD / YFT / YTD / YBN to export: archive path, bare name, disk path, or an archetype /
+    /// vehicle / ped name (`prop_atm_01`, `adder`) for its model file.
     pub path: String,
     /// Absolute folder to write into (created if missing). The XML is written as
     /// `<output_dir>\<name>.<ext>.xml` and textures as DDS into `<output_dir>\<name>\`, the
@@ -235,6 +237,40 @@ pub struct SearchArgs {
 pub struct NameArgs {
     /// Archetype name (`prop_atm_01`) or hex hash (`0x...`).
     pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RenderArgs {
+    /// Draw this model alone, like the model viewer: archetype name (`prop_parasol_01_c`),
+    /// vehicle / ped / model file name (`adder`), archive path or disk path.
+    pub model: Option<String>,
+    /// Draw the map like the world view, looking at this world position `[x, y, z]`.
+    pub position: Option<[f32; 3]>,
+    /// Draw the map around a placed archetype (`prop_parasol_01_c`): looks at one of its
+    /// placements (see find_placements). The first call indexes every ymap.
+    pub placed: Option<String>,
+    /// Which placement of `placed`, in find_placements order (default 0).
+    pub placement_index: Option<usize>,
+    /// Camera heading in degrees, GTA style: 0 looks north (+Y), 90 west, 180 south.
+    pub heading: Option<f32>,
+    /// Camera pitch in degrees, negative looks down (world default -20).
+    pub pitch: Option<f32>,
+    /// World: metres from the camera to the point (default 15, or from the size of `placed`).
+    pub distance: Option<f32>,
+    /// Model: 1 frames the whole model (default), 0.5 is twice as close.
+    pub zoom: Option<f32>,
+    /// Time of day in hours (default: the app's).
+    pub hour: Option<f32>,
+    /// Picture width (default 1280).
+    pub width: Option<u32>,
+    /// Picture height (default 720).
+    pub height: Option<u32>,
+    /// Where to save the full-size PNG (default: a file in the temp folder).
+    pub out_file: Option<String>,
+    /// World: longest wait for the streaming around the camera to finish (default 120 s).
+    pub max_seconds: Option<f32>,
+    /// Longest side of the returned preview image (default 1024, max 1920).
+    pub preview_size: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -353,12 +389,24 @@ pub(crate) fn name_hash(s: &str) -> u32 {
     joaat_lower(t)
 }
 
+/// An archive entry by path or file name, else the model file of an archetype / vehicle / ped
+/// name (`prop_parasol_01_c`, `adder`, or `prop_portaloo_01a.ydr` for a `.yft`).
+fn resolve_any(g: &Loaded, spec: &str) -> anyhow::Result<EntryRef> {
+    match g.resolve(spec) {
+        Ok(e) => Ok(e),
+        Err(err) => match crate::model::model_path(g, spec) {
+            Ok(path) => g.resolve(&path),
+            Err(_) => Err(err),
+        },
+    }
+}
+
 fn load(g: &Loaded, spec: &str) -> anyhow::Result<Input> {
     let p = std::path::Path::new(spec);
     if p.is_file() {
         return load_disk_input(p);
     }
-    input_from_entry(&g.resolve(spec)?)
+    input_from_entry(&resolve_any(g, spec)?)
 }
 
 fn placement_json(idx: &crate::game::EntityIndex, p: &Placement, dist: Option<f32>) -> Value {
@@ -572,7 +620,7 @@ impl CwServer {
         blocking(move || {
             let p = std::path::Path::new(&a.path);
             if !p.is_file() {
-                let e = g.resolve(&a.path)?;
+                let e = resolve_any(&g, &a.path)?;
                 if let Some(n) = e.nested_rpf() {
                     return Ok(ok_text(cw_cli::info::describe_rpf(&n)));
                 }
@@ -1056,6 +1104,108 @@ impl CwServer {
                 params: a.params.unwrap_or(true),
             };
             crate::model::model_info(&g, &a.name, &o).map(ok_json)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Take a picture with the CodeWalker RS app's own renderer (no window): a model alone like the model viewer (`model`), or the map like the world view at a world position (`position`) or around a placed archetype (`placed`). Camera by heading / pitch / distance (or zoom for models), time of day by `hour`. Returns the picture and saves the full-size PNG. Use it to check how things render; world renders wait for the streaming to finish (10-60 s)."
+    )]
+    async fn render(&self, Parameters(a): Parameters<RenderArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        // placed archetype: its placement from the entity index
+        let mut placed_at: Option<(Vec3, f32, String)> = None;
+        if let Some(name) = &a.placed {
+            let idx = match self.game.entities().await {
+                Ok(i) => i,
+                Err(e) => return tool_err(e),
+            };
+            let h = name_hash(name);
+            let list: Vec<&Placement> = idx
+                .by_archetype
+                .get(&h)
+                .map(|v| {
+                    v.iter()
+                        .map(|&i| &idx.items[i as usize])
+                        .filter(|p| is_hd(p))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let i = a.placement_index.unwrap_or(0);
+            let Some(p) = list.get(i) else {
+                return tool_err(format!(
+                    "{name} has {} placements (use find_placements)",
+                    list.len()
+                ));
+            };
+            let (centre, radius) = g
+                .cache
+                .archetype(h)
+                .map_or((Vec3::ZERO, 2.0), |ar| (ar.bs_centre(), ar.bs_radius()));
+            placed_at = Some((
+                p.position + p.orientation * centre,
+                (radius * 3.0).max(6.0),
+                idx.ymaps[p.ymap as usize].clone(),
+            ));
+        }
+        let game = self.game.config().ctx.game.clone();
+        blocking(move || {
+            let mut req = json!({
+                "width": a.width.unwrap_or(1280).clamp(64, 3840),
+                "height": a.height.unwrap_or(720).clamp(64, 2160),
+            });
+            if let Some(gf) = game {
+                req["game"] = json!(gf);
+            }
+            for (k, v) in [("heading", a.heading), ("pitch", a.pitch), ("hour", a.hour)] {
+                if let Some(v) = v {
+                    req[k] = json!(v);
+                }
+            }
+            let (label, extra) = if let Some(m) = &a.model {
+                let path = crate::model::model_path(&g, m)?;
+                req["mode"] = json!("model");
+                req["file"] = json!(path);
+                if let Some(z) = a.zoom {
+                    req["zoom"] = json!(z);
+                }
+                (m.clone(), json!({"file": path}))
+            } else {
+                let (target, dist, extra) = match (&placed_at, a.position) {
+                    (_, Some(p)) => (Vec3::from_array(p), 15.0, json!({})),
+                    (Some((p, d, ymap)), None) => (
+                        *p,
+                        *d,
+                        json!({"placement": [round2(p.x), round2(p.y), round2(p.z)], "ymap": ymap}),
+                    ),
+                    (None, None) => anyhow::bail!("give `model`, `position` or `placed`"),
+                };
+                req = crate::render::world_request(target.to_array(), &req);
+                req["distance"] = json!(a.distance.unwrap_or(dist));
+                req["max_seconds"] = json!(a.max_seconds.unwrap_or(120.0));
+                let label = a.placed.clone().unwrap_or_else(|| "world".into());
+                (label, extra)
+            };
+            let out = a
+                .out_file
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| crate::render::default_out(&label));
+            req["out"] = json!(out);
+            let wait = a.max_seconds.unwrap_or(120.0).clamp(5.0, 600.0) as u64 + 90;
+            let mut info = crate::render::run_app(&req, std::time::Duration::from_secs(wait))?;
+            if let (Some(o), Some(e)) = (info.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            let jpg =
+                crate::render::preview_jpeg(&out, a.preview_size.unwrap_or(1024).clamp(128, 1920))?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+            Ok(Ok(CallToolResult::success(vec![
+                ContentBlock::text(info.to_string()),
+                ContentBlock::image(b64, "image/jpeg"),
+            ])))
         })
         .await
     }

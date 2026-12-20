@@ -9,6 +9,7 @@ mod explorer;
 mod export;
 mod filetype;
 mod game;
+mod headless;
 mod project;
 mod settings;
 mod toasts;
@@ -24,6 +25,12 @@ fn main() -> eframe::Result {
         "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,eframe=warn,egui_wgpu=warn",
     ))
     .init();
+
+    // `codewalker --render <json>`: draw a picture without a window and exit (MCP `render`)
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--render") {
+        std::process::exit(headless::run(args.get(2).map_or("", String::as_str)));
+    }
 
     let settings = settings::Settings::load();
     let files: Vec<std::path::PathBuf> = std::env::args_os()

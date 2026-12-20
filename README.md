@@ -167,8 +167,8 @@ or Cursor search and inspect the game files: find files, read model and texture 
 archetypes, find where props are placed in the map, and export models as XML for Sollumz. It opens the game once
 and keeps it loaded, so lookups are fast.
 
-It never changes game files. `export_xml` and `export_textures` are the only tools that write, and only into the
-folder they are given.
+It never changes game files. `export_xml`, `export_textures` and `render` are the only tools that write, and only
+into the folder they are given (`render` defaults to the temp folder).
 
 `cw-mcp.exe` is in the release zip. To build it yourself:
 
@@ -198,6 +198,10 @@ Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) or Cursor (`.curs
 Options: `--gen9` for the Enhanced edition, `--dlc <pack>` or `--no-dlc`, `--mods`, `--index` to build the map
 placement index at startup, `--lazy` to open the game on the first call instead, and `-v` for logging (to stderr).
 
+`render` starts the app (`codewalker.exe` next to `cw-mcp.exe`, or `CW_APP`) with `--render` to draw without a window,
+using the app's settings. Tools that take a file also accept an archetype, vehicle or ped name (`prop_atm_01`,
+`adder`) and use its model file.
+
 | Tool | What it does |
 |---|---|
 | `game_status` | Load state, archive / entry / archetype counts, DLC level |
@@ -205,6 +209,7 @@ placement index at startup, `--lazy` to open the game on the first call instead,
 | `list_dir` | Browse a directory or nested archive |
 | `file_info` | Summary of a model, texture dictionary, collision file, archive and more |
 | `model_info` | A model's structure as JSON: drawables (fragment main, cloth, array), bones with their default-pose positions, shaders with textures and parameters, and per LOD every model and geometry (bone, placed offset, vertex layout, bounds, vertex colour values such as tint palette columns). Takes an archetype name or any model file name |
+| `render` | A picture from the app's own renderer: a model alone like the model viewer, or the map like the world view at a position or around a placed archetype, with camera heading, pitch, distance and time of day |
 | `meta_to_xml` | YMAP, YTYP, YMT, `.meta`, PSO and RBF to XML, returned in parts |
 | `export_xml` | YDR, YDD, YFT, YTD or YBN to CodeWalker XML with DDS textures, ready for Sollumz |
 | `export_textures` | Textures of many YTDs at once (a pattern, a list or a JSON file of paths) as DDS, grouped by folder |

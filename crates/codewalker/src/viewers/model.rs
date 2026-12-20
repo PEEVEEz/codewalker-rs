@@ -781,6 +781,46 @@ impl ModelViewer {
         }
     }
 
+    /// Draw the model into an offscreen picture (`codewalker --render`, the MCP `render` tool)
+    /// with the viewer's defaults (skydome, HDR, shadows): framed like the viewer opens it,
+    /// then turned to `view`. Returns RGBA pixels and the number of instances drawn.
+    pub fn render_headless(
+        &mut self,
+        r: &mut Renderer,
+        mgr: &RpfManager,
+        view: &crate::headless::ShotView,
+        (w, h): (u32, u32),
+    ) -> (Vec<u8>, usize) {
+        self.venv.env = super::viewenv::load_env(mgr, r.supports_bc()).ok();
+        if let Some(env) = &self.venv.env {
+            r.set_sky_textures(env.stars.as_ref(), env.moon.as_ref());
+        }
+        if let Some(hour) = view.hour {
+            self.venv.opts.time_of_day = (hour.rem_euclid(24.0) * 60.0).round() as i32;
+        }
+        self.venv.apply(&mut self.viewport.options);
+        self.build_scene(r);
+        let cam = &mut self.viewport.camera;
+        if let Some(y) = view.heading {
+            cam.target_yaw = y.to_radians();
+        }
+        if let Some(p) = view.pitch {
+            cam.target_pitch = p.to_radians();
+        }
+        cam.target_distance *= view.zoom.max(0.01);
+        cam.snap();
+        let env = self.venv.environment(0.0);
+        r.set_environment(env);
+        let target = r.create_target(w, h);
+        r.render(
+            &target,
+            &self.viewport.camera,
+            &self.scene,
+            &self.viewport.options,
+        );
+        (r.read_pixels(&target), self.drawn)
+    }
+
     fn skeleton_and_anim_ui(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>) {
         // external skeleton job
         if let Some(j) = &mut self.skel_job

@@ -6,6 +6,7 @@
 
 mod game;
 mod model;
+mod render;
 mod server;
 
 use std::path::PathBuf;

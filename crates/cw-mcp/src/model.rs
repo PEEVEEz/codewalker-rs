@@ -126,6 +126,11 @@ fn find(g: &Loaded, spec: &str) -> Result<Found> {
     })
 }
 
+/// Archive (or disk) path of the model file a spec names (archetype names included).
+pub fn model_path(g: &Loaded, spec: &str) -> Result<String> {
+    Ok(find(g, spec)?.path)
+}
+
 /// `model_info` for a spec.
 pub fn model_info(g: &Loaded, spec: &str, o: &Opts) -> Result<Value> {
     let f = find(g, spec)?;

@@ -673,6 +673,7 @@ dependencies = [
  "image",
  "log",
  "parking_lot",
+ "pollster 1.0.3",
  "rayon",
  "rfd",
  "rodio",
@@ -2115,6 +2116,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

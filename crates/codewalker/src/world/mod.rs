@@ -55,6 +55,7 @@ pub mod env_panel;
 pub mod fx;
 pub mod fx_graphics;
 pub mod gpu_budget;
+pub mod headless;
 pub mod input;
 pub mod keybindings;
 #[cfg(test)]
