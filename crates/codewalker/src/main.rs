@@ -10,6 +10,7 @@ mod export;
 mod filetype;
 mod game;
 mod headless;
+mod objects;
 mod project;
 mod settings;
 mod toasts;

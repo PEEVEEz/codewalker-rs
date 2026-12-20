@@ -22,6 +22,8 @@ pub enum TabKind {
     Explorer,
     /// The world view (single instance, state in the app).
     World,
+    /// The object browser (single instance, state in the app).
+    Objects,
     /// A file viewer.
     Viewer(Box<dyn Viewer>),
     /// A viewer being built.
@@ -46,6 +48,7 @@ pub struct Tab {
 struct TabHost<'a> {
     explorer: &'a mut Explorer,
     world: &'a mut WorldView,
+    objects: &'a mut crate::objects::ObjectBrowser,
     renderer: Option<&'a mut Renderer>,
     game: &'a Game,
     toasts: &'a mut Toasts,
@@ -65,6 +68,7 @@ impl TabViewer for TabHost<'_> {
         match &tab.kind {
             TabKind::Explorer => "📂 Explorer".into(),
             TabKind::World => "🌍 World".into(),
+            TabKind::Objects => "📦 Objects".into(),
             TabKind::Viewer(v) => v.title().into(),
             TabKind::Loading(l) => format!("⏳ {}", l.title).into(),
             TabKind::Failed { title, .. } => format!("⚠ {title}").into(),
@@ -84,6 +88,27 @@ impl TabViewer for TabHost<'_> {
                     self.game.manager.clone(),
                     self.game.generation,
                     self.settings,
+                    self.toasts,
+                );
+            }
+            TabKind::Objects => {
+                // the browser uses the world's game file cache (loaded here if the World tab
+                // has not loaded it yet)
+                let cache = self.world.shared_cache(
+                    ui.ctx(),
+                    self.game.manager.clone(),
+                    self.game.generation,
+                    self.settings,
+                );
+                let status = self.world.load_status();
+                self.objects.ui(
+                    ui,
+                    self.renderer.as_deref_mut(),
+                    cache,
+                    &status,
+                    self.game.manager.clone(),
+                    self.settings,
+                    self.actions,
                     self.toasts,
                 );
             }
@@ -112,8 +137,10 @@ impl TabViewer for TabHost<'_> {
     }
 
     fn on_close(&mut self, tab: &mut Tab) -> egui_dock::tab_viewer::OnCloseResponse {
-        if let TabKind::Viewer(v) = &mut tab.kind {
-            v.on_close(self.renderer.as_deref_mut());
+        match &mut tab.kind {
+            TabKind::Viewer(v) => v.on_close(self.renderer.as_deref_mut()),
+            TabKind::Objects => self.objects.close(self.renderer.as_deref_mut()),
+            _ => {}
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -194,6 +221,7 @@ pub struct CodeWalkerApp {
     next_tab: u64,
     explorer: Explorer,
     world: WorldView,
+    objects: crate::objects::ObjectBrowser,
     toasts: Toasts,
     hashgen: HashGen,
     jenkind: JenkInd,
@@ -252,6 +280,7 @@ impl CodeWalkerApp {
             next_tab: 2,
             explorer: Explorer::default(),
             world: WorldView::default(),
+            objects: Default::default(),
             toasts,
             hashgen: HashGen::default(),
             jenkind: JenkInd::default(),
@@ -326,6 +355,17 @@ impl CodeWalkerApp {
         }
     }
 
+    fn show_objects(&mut self) {
+        if let Some(path) = self
+            .dock
+            .find_tab_from(|t| matches!(t.kind, TabKind::Objects))
+        {
+            let _ = self.dock.set_active_tab(path);
+        } else {
+            self.add_tab(Some("objects".into()), TabKind::Objects);
+        }
+    }
+
     /// Open the Peds / Vehicles / Cutscene window (one tab each).
     fn show_game_viewer(&mut self, ctx: &egui::Context, which: &str) {
         let ocx = OpenCtx {
@@ -338,6 +378,33 @@ impl CodeWalkerApp {
             _ => Box::new(crate::viewers::cutscene::CutsceneViewer::new(ctx, &ocx)),
         };
         self.add_tab(Some(which.to_string()), TabKind::Viewer(v));
+    }
+
+    /// Open (or bring up) the Vehicles / Peds window and show `name` in it.
+    fn show_game_item(&mut self, ctx: &egui::Context, which: &str, name: &str) {
+        let mut found = false;
+        for (_, tab) in self.dock.iter_all_tabs_mut() {
+            if tab.key.as_deref() == Some(which)
+                && let TabKind::Viewer(v) = &mut tab.kind
+            {
+                v.select(name);
+                found = true;
+            }
+        }
+        if found {
+            if let Some(path) = self.dock.find_tab_from(|t| t.key.as_deref() == Some(which)) {
+                let _ = self.dock.set_active_tab(path);
+            }
+        } else {
+            self.show_game_viewer(ctx, which);
+            for (_, tab) in self.dock.iter_all_tabs_mut() {
+                if tab.key.as_deref() == Some(which)
+                    && let TabKind::Viewer(v) = &mut tab.kind
+                {
+                    v.select(name);
+                }
+            }
+        }
     }
 
     fn show_explorer(&mut self) {
@@ -403,6 +470,8 @@ impl CodeWalkerApp {
                     self.world.teleport(p);
                     self.show_world();
                 }
+                AppAction::ShowVehicle(name) => self.show_game_item(ctx, "vehicles", &name),
+                AppAction::ShowPed(name) => self.show_game_item(ctx, "peds", &name),
             }
         }
     }
@@ -483,6 +552,10 @@ impl CodeWalkerApp {
                 }
                 if ui.button("JenkInd...").clicked() {
                     self.jenkind.open = true;
+                    ui.close();
+                }
+                if ui.button("Object browser").clicked() {
+                    self.show_objects();
                     ui.close();
                 }
                 if ui.button("World search").clicked() {
@@ -798,6 +871,7 @@ impl eframe::App for CodeWalkerApp {
         let mut host = TabHost {
             explorer: &mut self.explorer,
             world: &mut self.world,
+            objects: &mut self.objects,
             renderer: self.renderer.as_mut(),
             game: &self.game,
             toasts: &mut self.toasts,

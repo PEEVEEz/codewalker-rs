@@ -319,7 +319,7 @@ pub fn sun_direction(hour: f32) -> Vec3 {
 }
 
 /// Convert one world drawable (blocking; runs in a job).
-fn convert_world_drawable(
+pub(crate) fn convert_world_drawable(
     cache: &GameFileCache,
     dr: &DrawableRef,
     archetype: u32,
@@ -560,6 +560,57 @@ pub(crate) fn world_texture_set(
 }
 
 impl WorldView {
+    /// The world's game file cache (archetype index, file loading), shared with the object
+    /// browser. Starts loading the world when it has not started yet, and finishes the load
+    /// while the World tab is not shown. `Ok(None)` while loading, with the status text.
+    pub fn shared_cache(
+        &mut self,
+        ctx: &egui::Context,
+        manager: Option<Arc<RpfManager>>,
+        generation: u64,
+        settings: &Settings,
+    ) -> Result<Option<Arc<GameFileCache>>, String> {
+        if self.generation != generation {
+            if !self.slots.is_empty() {
+                // models on the GPU: the World tab resets with the renderer
+                return Ok(None);
+            }
+            // the same switch the World tab makes, so it does not throw this load away
+            self.reset(None);
+            self.generation = generation;
+            self.options.lod_mult = settings.lod_multiplier.clamp(0.1, 5.0);
+            if let Some(p) = settings.world_camera {
+                self.teleport(Vec3::from_array(p));
+            }
+        }
+        if let State::Loading(p) = &mut self.state
+            && let Some(r) = p.poll()
+        {
+            self.state = match r {
+                Ok((cache, world)) => {
+                    self.dlc_names = cache.dlc_names();
+                    State::Ready { cache, world }
+                }
+                Err(e) => State::Failed(e),
+            };
+        }
+        match (&self.state, manager) {
+            (State::Idle, Some(m)) => {
+                self.start(ctx, m, settings);
+                Ok(None)
+            }
+            (State::Idle, None) => Err("load the game folder first (File → Settings)".into()),
+            (State::Loading(_), _) => Ok(None),
+            (State::Failed(e), _) => Err(e.clone()),
+            (State::Ready { cache, .. }, _) => Ok(Some(cache.clone())),
+        }
+    }
+
+    /// What the world is loading (shown while [`Self::shared_cache`] is `Ok(None)`).
+    pub fn load_status(&self) -> String {
+        self.status.lock().clone()
+    }
+
     /// Move the camera pivot to `p` (CodeWalker `GoToPosition`).
     pub fn teleport(&mut self, p: Vec3) {
         self.viewport.camera.go_to(p);

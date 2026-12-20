@@ -47,6 +47,10 @@ pub enum AppAction {
     OpenLoose(Vec<PathBuf>),
     /// Show the world view tab and teleport.
     ShowWorldAt(glam::Vec3),
+    /// Show the Vehicles window with this model.
+    ShowVehicle(String),
+    /// Show the Peds window with this ped.
+    ShowPed(String),
     /// Save new contents of an archive entry (explorer edit mode).
     SaveEntry(cw_rpf::EntryRef, Vec<u8>),
 }
@@ -102,6 +106,8 @@ pub trait Viewer: Send {
     fn ui(&mut self, ui: &mut egui::Ui, cx: &mut ViewCtx<'_>);
     /// Release GPU resources when the tab closes.
     fn on_close(&mut self, _renderer: Option<&mut Renderer>) {}
+    /// Show the item named `name` (the Vehicles / Peds windows; others ignore it).
+    fn select(&mut self, _name: &str) {}
 }
 
 /// Context for building viewers on a worker thread.

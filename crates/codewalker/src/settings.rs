@@ -42,6 +42,14 @@ pub struct Settings {
     pub gpu_geometry_cache_mb: u32,
     /// World view: texture cache limit in MB (CodeWalker `GPUTextureCacheSize`).
     pub gpu_texture_cache_mb: u32,
+    /// Object browser: favourite archetypes (name hashes).
+    pub favorite_objects: Vec<u32>,
+    /// Object browser: favourite vehicles (model name hashes).
+    pub favorite_vehicles: Vec<u32>,
+    /// Object browser: favourite peds (name hashes).
+    pub favorite_peds: Vec<u32>,
+    /// Object browser: keep the pictures on disk.
+    pub object_pictures_on_disk: bool,
 }
 
 /// Default geometry cache limit in MB. CodeWalker's is 512; ours also keeps a position only copy
@@ -67,6 +75,10 @@ impl Default for Settings {
             gpu_flush_time: 0.1,
             gpu_geometry_cache_mb: DEFAULT_GEOMETRY_CACHE_MB,
             gpu_texture_cache_mb: DEFAULT_TEXTURE_CACHE_MB,
+            favorite_objects: Vec::new(),
+            favorite_vehicles: Vec::new(),
+            favorite_peds: Vec::new(),
+            object_pictures_on_disk: true,
         }
     }
 }

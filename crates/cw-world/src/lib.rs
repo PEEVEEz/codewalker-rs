@@ -2,6 +2,7 @@
 
 pub mod archetype;
 pub mod cache;
+pub mod catalog;
 pub mod clouds;
 pub mod collision;
 pub mod collision_edit;

@@ -9,7 +9,7 @@ use cw_cli::export::{collect_textures, texture_png};
 use cw_cli::pattern::Pattern;
 use cw_core::{JenkIndex, joaat_lower};
 use cw_rpf::EntryRef;
-use cw_world::search::{name_of, search_archetypes};
+use cw_world::search::name_of;
 use glam::Vec3;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
@@ -225,12 +225,61 @@ pub struct FindTextureArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SearchArgs {
-    /// Substring of the archetype or asset name (at least 2 characters).
+    /// Words of the archetype name (all must match; at least 2 characters unless `dlc` or
+    /// `category` is given).
+    #[serde(default)]
     pub query: String,
+    /// Only this DLC: pack name (`mpheist4`), update name or part of it (`cayo perico`,
+    /// `agents of sabotage`) or `base game`. See list_dlcs.
+    pub dlc: Option<String>,
+    /// Only categories containing this (the archive folders, e.g. `props/roadside`,
+    /// `v_seating_tables`).
+    pub category: Option<String>,
     /// First result to return.
     pub offset: Option<usize>,
     /// Max results (default 50, max 500).
     pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct VehicleSearchArgs {
+    /// Words of the spawn name or in-game name (`adder`, `truffade`, `police`); empty lists all.
+    #[serde(default)]
+    pub query: String,
+    /// Only this class (as the game's menus name them: Super, Sports, Emergency, Helicopters...).
+    pub class: Option<String>,
+    /// Only this DLC: pack name, update name or part of it, or `base game`.
+    pub dlc: Option<String>,
+    /// First result to return.
+    pub offset: Option<usize>,
+    /// Max results (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PedSearchArgs {
+    /// Words of the ped name (`a_m_y_`, `cop`, `hipster`); empty lists all.
+    #[serde(default)]
+    pub query: String,
+    /// Only this ped type (`Civilian male`, `Cop`, `Animal`, `CIVFEMALE`...).
+    pub ped_type: Option<String>,
+    /// Only this DLC: pack name, update name or part of it, or `base game`.
+    pub dlc: Option<String>,
+    /// First result to return.
+    pub offset: Option<usize>,
+    /// Max results (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ThumbnailsArgs {
+    /// `objects`, `vehicles` or `peds`.
+    pub kind: String,
+    /// Archetype, vehicle model or ped names (at most 24 per call).
+    pub names: Vec<String>,
+    /// Draw the pictures again even when the browser has them saved.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -242,8 +291,14 @@ pub struct NameArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct RenderArgs {
     /// Draw this model alone, like the model viewer: archetype name (`prop_parasol_01_c`),
-    /// vehicle / ped / model file name (`adder`), archive path or disk path.
+    /// model file name, archive path or disk path.
     pub model: Option<String>,
+    /// Draw this vehicle like the Vehicles window: spawn name (`adder`), wheels on, in its first
+    /// colour combination.
+    pub vehicle: Option<String>,
+    /// Draw this ped like the Peds window: name (`a_m_y_hipster_01`), the first drawable of each
+    /// component.
+    pub ped: Option<String>,
     /// Draw the map like the world view, looking at this world position `[x, y, z]`.
     pub position: Option<[f32; 3]>,
     /// Draw the map around a placed archetype (`prop_parasol_01_c`): looks at one of its
@@ -253,9 +308,9 @@ pub struct RenderArgs {
     pub placement_index: Option<usize>,
     /// Camera heading in degrees, GTA style: 0 looks north (+Y), 90 west, 180 south.
     pub heading: Option<f32>,
-    /// Camera pitch in degrees, negative looks down (world default -20).
+    /// Camera pitch in degrees, negative looks down (world default -20, `placed` -30).
     pub pitch: Option<f32>,
-    /// World: metres from the camera to the point (default 15, or from the size of `placed`).
+    /// World: metres from the camera to the point (default 15; for `placed` 4x its size, at least 20).
     pub distance: Option<f32>,
     /// Model: 1 frames the whole model (default), 0.5 is twice as close.
     pub zoom: Option<f32>,
@@ -354,6 +409,7 @@ pub struct LabelsArgs {
 #[derive(Clone)]
 pub struct CwServer {
     game: Arc<Game>,
+    lists: Arc<crate::catalogs::Lists>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -493,6 +549,7 @@ impl CwServer {
     pub fn new(game: Arc<Game>) -> Self {
         Self {
             game,
+            lists: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -981,7 +1038,7 @@ impl CwServer {
     }
 
     #[tool(
-        description = "Search archetypes (the game's object definitions from ytyp files: props, buildings, interiors) by name or asset name substring. Returns name, ytyp, drawable / texture dictionary, size and LOD distance."
+        description = "Search archetypes (the game's object definitions from ytyp files: props, buildings) by name words, category (archive folder, e.g. props/roadside) and DLC (pack or update name, e.g. 'cayo perico'). Returns name, category, DLC with its update name and month, hash (signed and hex), size, texture dictionary and LOD distance, sorted by name."
     )]
     async fn search_archetypes(&self, Parameters(a): Parameters<SearchArgs>) -> ToolResult {
         let g = match self.game.get().await {
@@ -989,29 +1046,134 @@ impl CwServer {
             Err(e) => return tool_err(e),
         };
         blocking(move || {
-            let q = a.query.trim().to_lowercase();
-            if q.len() < 2 {
-                anyhow::bail!("query must be at least 2 characters");
+            let filtered = a.dlc.is_some() || a.category.is_some();
+            if a.query.trim().len() < 2 && !filtered {
+                anyhow::bail!("query must be at least 2 characters (or give dlc / category)");
             }
-            let found = search_archetypes(&g.cache, &q);
-            let items: Vec<Value> = found
-                .iter()
-                .map(|r| {
-                    let mut v = json!({ "name": r.name, "ytyp": r.ytyp, "hash": hex(r.hash) });
-                    if !r.asset_name.eq_ignore_ascii_case(&r.name) {
-                        v["asset_name"] = json!(r.asset_name);
-                    }
-                    if let Some(arch) = g.cache.archetype(r.hash) {
-                        let size = arch.bb_max() - arch.bb_min();
-                        v["kind"] = json!(format!("{:?}", arch.kind()).to_lowercase());
-                        v["txd"] = json!(name_of(arch.texture_dict()));
-                        v["size"] = json!([round2(size.x), round2(size.y), round2(size.z)]);
-                        v["lod_dist"] = json!(arch.lod_dist());
-                    }
-                    v
-                })
-                .collect();
+            let items = crate::catalogs::search_archetypes(
+                &g.cache,
+                &a.query,
+                a.category.as_deref(),
+                a.dlc.as_deref(),
+            )?;
             Ok(ok_json(page(&items, a.offset, a.limit)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Search the vehicles of vehicles.meta by spawn name or in-game name (make and model, e.g. 'Truffade Adder'), class and DLC (pack or update name). Returns spawn name, in-game name, class, type, DLC with its update name and month, hash (signed and hex), handling id and texture dictionary."
+    )]
+    async fn search_vehicles(&self, Parameters(a): Parameters<VehicleSearchArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        let lists = self.lists.clone();
+        blocking(move || {
+            let list = lists.vehicles(&g.cache);
+            let items = crate::catalogs::search_vehicles(
+                &list,
+                &a.query,
+                a.class.as_deref(),
+                a.dlc.as_deref(),
+            )?;
+            let mut v = page(&items, a.offset, a.limit);
+            if items.is_empty() && a.class.is_some() {
+                v["classes"] = json!(crate::catalogs::vehicle_classes());
+            }
+            Ok(ok_json(v))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Search the peds of peds.ymt by name words, ped type (Civilian male, Cop, Animal, Gang...) and DLC (pack or update name). Returns name, type, DLC with its update name and month, hash (signed and hex), props, movement clipset and relationship group."
+    )]
+    async fn search_peds(&self, Parameters(a): Parameters<PedSearchArgs>) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        let lists = self.lists.clone();
+        blocking(move || {
+            let list = lists.peds(&g.cache);
+            let items = crate::catalogs::search_peds(
+                &list,
+                &a.query,
+                a.ped_type.as_deref(),
+                a.dlc.as_deref(),
+            )?;
+            Ok(ok_json(page(&items, a.offset, a.limit)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Every DLC pack of the game with its update name and release month ('(2024/12) Agents of Sabotage', mp2024_02), newest first, and how many objects, vehicles and peds come from it. The dlc filters of the search tools take a pack or (part of) an update name."
+    )]
+    async fn list_dlcs(&self) -> ToolResult {
+        let g = match self.game.get().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e),
+        };
+        let lists = self.lists.clone();
+        blocking(move || Ok(ok_json(json!(crate::catalogs::list_dlcs(&g.cache, &lists))))).await
+    }
+
+    #[tool(
+        description = "The object browser's pictures (320x192 JPEG cards: the model on a light blue background) of up to 24 objects, vehicles or peds: the ones the app has saved come back at once, the others are drawn by the app (no window) and saved for the browser too. Good for showing a set of search results at a glance."
+    )]
+    async fn thumbnails(&self, Parameters(a): Parameters<ThumbnailsArgs>) -> ToolResult {
+        let game = self.game.config().ctx.game.clone();
+        blocking(move || {
+            let kind = crate::catalogs::ThumbKind::parse(&a.kind)?;
+            if a.names.is_empty() {
+                anyhow::bail!("give at least one name");
+            }
+            let names: Vec<String> = a.names.into_iter().take(24).collect();
+            let missing: Vec<&String> = names
+                .iter()
+                .filter(|n| a.force || !crate::catalogs::picture_path(kind, n).is_file())
+                .collect();
+            // the app draws the missing ones in one go
+            let mut errors: std::collections::HashMap<String, String> = Default::default();
+            if !missing.is_empty() {
+                let mut req = json!({
+                    "mode": "thumbs",
+                    "kind": kind.name(),
+                    "names": missing,
+                    "force": a.force,
+                });
+                if let Some(gf) = &game {
+                    req["game"] = json!(gf);
+                }
+                let wait = std::time::Duration::from_secs(120 + 10 * missing.len() as u64);
+                let reply = crate::render::run_app(&req, wait)?;
+                for p in reply["pictures"].as_array().into_iter().flatten() {
+                    if let (Some(n), Some(e)) = (p["name"].as_str(), p["error"].as_str()) {
+                        errors.insert(n.to_string(), e.to_string());
+                    }
+                }
+            }
+            let mut blocks = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                let path = crate::catalogs::picture_path(kind, n);
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        blocks.push(ContentBlock::text(format!("{}. {n}", i + 1)));
+                        blocks.push(ContentBlock::image(
+                            base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            "image/jpeg",
+                        ));
+                    }
+                    Err(_) => {
+                        let why = errors.get(n).map_or("no picture", String::as_str);
+                        blocks.push(ContentBlock::text(format!("{}. {n}: {why}", i + 1)));
+                    }
+                }
+            }
+            Ok(Ok(CallToolResult::success(blocks)))
         })
         .await
     }
@@ -1147,7 +1309,7 @@ impl CwServer {
                 .map_or((Vec3::ZERO, 2.0), |ar| (ar.bs_centre(), ar.bs_radius()));
             placed_at = Some((
                 p.position + p.orientation * centre,
-                (radius * 3.0).max(6.0),
+                (radius * 4.0).max(20.0),
                 idx.ymaps[p.ymap as usize].clone(),
             ));
         }
@@ -1165,7 +1327,19 @@ impl CwServer {
                     req[k] = json!(v);
                 }
             }
-            let (label, extra) = if let Some(m) = &a.model {
+            let (label, extra) = if let Some((mode, name)) = a
+                .vehicle
+                .as_ref()
+                .map(|v| ("vehicle", v))
+                .or(a.ped.as_ref().map(|p| ("ped", p)))
+            {
+                req["mode"] = json!(mode);
+                req["name"] = json!(name);
+                if let Some(z) = a.zoom {
+                    req["zoom"] = json!(z);
+                }
+                (name.clone(), json!({}))
+            } else if let Some(m) = &a.model {
                 let path = crate::model::model_path(&g, m)?;
                 req["mode"] = json!("model");
                 req["file"] = json!(path);
@@ -1181,10 +1355,16 @@ impl CwServer {
                         *d,
                         json!({"placement": [round2(p.x), round2(p.y), round2(p.z)], "ymap": ymap}),
                     ),
-                    (None, None) => anyhow::bail!("give `model`, `position` or `placed`"),
+                    (None, None) => {
+                        anyhow::bail!("give `model`, `vehicle`, `ped`, `position` or `placed`")
+                    }
                 };
                 req = crate::render::world_request(target.to_array(), &req);
                 req["distance"] = json!(a.distance.unwrap_or(dist));
+                // a placed prop is seen from above its surroundings (walls, trees) by default
+                if placed_at.is_some() && a.position.is_none() && a.pitch.is_none() {
+                    req["pitch"] = json!(-30.0);
+                }
                 req["max_seconds"] = json!(a.max_seconds.unwrap_or(120.0));
                 let label = a.placed.clone().unwrap_or_else(|| "world".into());
                 (label, extra)

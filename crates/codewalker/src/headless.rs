@@ -8,8 +8,13 @@
 //!  "hour": 13, "width": 1280, "height": 720, "out": "C:\\shot.png", "max_seconds": 120}
 //! {"mode": "model", "file": "x64e.rpf\\levels\\gta5\\vehicles.rpf\\adder.yft",
 //!  "heading": 135, "pitch": -15, "zoom": 1.0, "out": "C:\\adder.png"}
+//! {"mode": "vehicle", "name": "adder", "out": "C:\\adder.png"}
+//! {"mode": "ped", "name": "a_m_y_hipster_01", "out": "C:\\ped.png"}
+//! {"mode": "thumbs", "kind": "vehicles", "names": ["adder", "zentorno"], "force": false}
 //! ```
 //!
+//! `vehicle` / `ped` draw like the Vehicles / Peds windows (paint, assembled components);
+//! `thumbs` makes the object browser's pictures that are missing, where the browser keeps them.
 //! `game` overrides the game folder of the settings. One JSON line is printed on success, the
 //! error on stderr (exit code 1) otherwise.
 
@@ -46,7 +51,17 @@ pub struct ShotView {
 #[derive(Deserialize)]
 struct Request {
     mode: String,
-    out: PathBuf,
+    out: Option<PathBuf>,
+    /// `vehicle` / `ped`: the spawn name.
+    name: Option<String>,
+    /// `thumbs`: objects, vehicles or peds.
+    kind: Option<String>,
+    /// `thumbs`: the names.
+    #[serde(default)]
+    names: Vec<String>,
+    /// `thumbs`: redraw the saved pictures too.
+    #[serde(default)]
+    force: bool,
     game: Option<PathBuf>,
     target: Option<[f32; 3]>,
     file: Option<String>,
@@ -136,6 +151,21 @@ fn render(arg: &str) -> Result<serde_json::Value, String> {
         zoom: req.zoom.unwrap_or(1.0),
         hour: req.hour,
     };
+    if req.mode == "thumbs" {
+        let kind = req
+            .kind
+            .as_deref()
+            .and_then(crate::objects::headless::kind_of)
+            .ok_or("thumbs needs \"kind\": objects, vehicles or peds")?;
+        let pictures = crate::objects::headless::make_pictures(
+            &mut r, &mgr, &settings, kind, &req.names, req.force,
+        );
+        return Ok(json!({
+            "pictures": pictures,
+            "seconds": (t0.elapsed().as_secs_f32() * 10.0).round() / 10.0,
+        }));
+    }
+    let out_path = req.out.clone().ok_or("a picture needs \"out\"")?;
     let (pixels, info) = match req.mode.as_str() {
         "world" => {
             let t = req
@@ -173,18 +203,39 @@ fn render(arg: &str) -> Result<serde_json::Value, String> {
             let (px, drawn) = v.render_headless(&mut r, &mgr, &view, (w, h));
             (px, json!({"drawn": drawn}))
         }
-        m => return Err(format!("unknown mode {m} (world or model)")),
+        "vehicle" | "ped" => {
+            let name = req
+                .name
+                .as_deref()
+                .ok_or("vehicle / ped renders need \"name\"")?;
+            let kind = crate::objects::headless::kind_of(&req.mode).ok_or("bad mode")?;
+            let px = crate::objects::headless::render_one(
+                &mut r,
+                &mgr,
+                &settings,
+                kind,
+                name,
+                &view,
+                (w, h),
+            )?;
+            (px, json!({"name": name}))
+        }
+        m => {
+            return Err(format!(
+                "unknown mode {m} (world, model, vehicle, ped or thumbs)"
+            ));
+        }
     };
     let img = image::RgbaImage::from_raw(w, h, pixels).ok_or("read back failed")?;
     // the target has no meaningful alpha: save it opaque
     let img = image::DynamicImage::ImageRgba8(img).to_rgb8();
-    if let Some(d) = req.out.parent() {
+    if let Some(d) = out_path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    img.save(&req.out)
-        .map_err(|e| format!("{}: {e}", req.out.display()))?;
+    img.save(&out_path)
+        .map_err(|e| format!("{}: {e}", out_path.display()))?;
     let mut out = json!({
-        "out": req.out.display().to_string(),
+        "out": out_path.display().to_string(),
         "width": w,
         "height": h,
         "seconds": (t0.elapsed().as_secs_f32() * 10.0).round() / 10.0,

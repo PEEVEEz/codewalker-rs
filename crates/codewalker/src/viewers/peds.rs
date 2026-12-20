@@ -1440,6 +1440,10 @@ impl PedsViewer {
 }
 
 impl Viewer for PedsViewer {
+    fn select(&mut self, name: &str) {
+        self.select_ped(name);
+    }
+
     fn title(&self) -> String {
         "Ped Viewer".to_string()
     }

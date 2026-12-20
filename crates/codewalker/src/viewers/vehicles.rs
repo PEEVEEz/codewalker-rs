@@ -2971,6 +2971,10 @@ fn info_panel(ui: &mut egui::Ui, i: &VehicleInitData, _cat: &VehicleCatalog) {
 }
 
 impl Viewer for VehiclesViewer {
+    fn select(&mut self, name: &str) {
+        self.select_vehicle(name);
+    }
+
     fn title(&self) -> String {
         "Vehicles".to_string()
     }

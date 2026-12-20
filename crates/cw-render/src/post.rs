@@ -80,6 +80,11 @@ pub(super) struct PostTarget {
 }
 
 impl PostTarget {
+    /// Forget the eye adaptation: the next frame snaps to its own scene luminance.
+    pub(super) fn reset_adaptation(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).last = None;
+    }
+
     /// Create the textures for a `width` x `height` target.
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let (hdr, hdr_view) = texture(device, "cw hdr scene", width, height, COLOR_FORMAT);

@@ -58,6 +58,7 @@ assistants search and inspect the game files.
 - RPF explorer with an edit mode and icon, list and details views.
 - Texture viewer, and a model viewer with GPU skinning, animation playback, and material and light editors.
 - Peds window with animation, Vehicles window with colours and liveries, and a Cutscene window.
+- Object browser: every archetype, vehicle and ped in a searchable grid of pictures, filtered by category (archive folder, vehicle class, ped type), DLC update and favourites, with a live 3D preview. Pictures are made while scrolling and kept on disk (up to 400 MB per kind).
 - Audio player and Audio Explorer.
 - Viewers for REL, FXC, YPT, YLD, MRF, GTXD, distant lights and records, plus binary search and extract tools.
 
@@ -168,7 +169,8 @@ archetypes, find where props are placed in the map, and export models as XML for
 and keeps it loaded, so lookups are fast.
 
 It never changes game files. `export_xml`, `export_textures` and `render` are the only tools that write, and only
-into the folder they are given (`render` defaults to the temp folder).
+into the folder they are given (`render` defaults to the temp folder). `thumbnails` saves the pictures it draws into
+the object browser's picture folder.
 
 `cw-mcp.exe` is in the release zip. To build it yourself:
 
@@ -198,8 +200,8 @@ Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) or Cursor (`.curs
 Options: `--gen9` for the Enhanced edition, `--dlc <pack>` or `--no-dlc`, `--mods`, `--index` to build the map
 placement index at startup, `--lazy` to open the game on the first call instead, and `-v` for logging (to stderr).
 
-`render` starts the app (`codewalker.exe` next to `cw-mcp.exe`, or `CW_APP`) with `--render` to draw without a window,
-using the app's settings. Tools that take a file also accept an archetype, vehicle or ped name (`prop_atm_01`,
+`render` and `thumbnails` start the app (`codewalker.exe` next to `cw-mcp.exe`, or `CW_APP`) with `--render` to draw
+without a window, using the app's settings. Tools that take a file also accept an archetype, vehicle or ped name (`prop_atm_01`,
 `adder`) and use its model file.
 
 | Tool | What it does |
@@ -209,14 +211,18 @@ using the app's settings. Tools that take a file also accept an archetype, vehic
 | `list_dir` | Browse a directory or nested archive |
 | `file_info` | Summary of a model, texture dictionary, collision file, archive and more |
 | `model_info` | A model's structure as JSON: drawables (fragment main, cloth, array), bones with their default-pose positions, shaders with textures and parameters, and per LOD every model and geometry (bone, placed offset, vertex layout, bounds, vertex colour values such as tint palette columns). Takes an archetype name or any model file name |
-| `render` | A picture from the app's own renderer: a model alone like the model viewer, or the map like the world view at a position or around a placed archetype, with camera heading, pitch, distance and time of day |
+| `render` | A picture from the app's own renderer: a model alone like the model viewer, a vehicle in its first paint or a ped assembled like their windows, or the map like the world view at a position or around a placed archetype, with camera heading, pitch, distance and time of day |
+| `thumbnails` | The object browser's picture cards of up to 24 objects, vehicles or peds; ones not saved yet are drawn by the app and kept for the browser |
 | `meta_to_xml` | YMAP, YTYP, YMT, `.meta`, PSO and RBF to XML, returned in parts |
 | `export_xml` | YDR, YDD, YFT, YTD or YBN to CodeWalker XML with DDS textures, ready for Sollumz |
 | `export_textures` | Textures of many YTDs at once (a pattern, a list or a JSON file of paths) as DDS, grouped by folder |
 | `list_textures` | Textures of a YTD, or embedded in a YDR, YDD or YFT |
 | `preview_texture` | A texture as a downscaled PNG the assistant can look at |
 | `find_texture` | Which YTD holds a texture, following HD and parent dictionaries |
-| `search_archetypes` | Archetypes by name, with ytyp, texture dictionary, size and LOD distance |
+| `search_archetypes` | Archetypes by name words, category and DLC, with ytyp, texture dictionary, size and LOD distance |
+| `search_vehicles` | Vehicles by spawn or in-game name, class and DLC, with hash, handling id and type |
+| `search_peds` | Peds by name, ped type and DLC, with hash, movement clipset and relationship group |
+| `list_dlcs` | Every DLC pack with its update name and month and how many objects, vehicles and peds it adds. The `dlc` filters take a pack (`mpheist4`) or an update name (`cayo perico`) |
 | `archetype_info` | One archetype in full, including interior rooms, portals and entity sets |
 | `find_placements` | Every placement of an archetype in the map and in interiors: position, heading, ymap |
 | `entities_near` | Entities around a world position, nearest first |

@@ -4,6 +4,7 @@
 //!
 //! stdout carries the protocol, so all logging goes to stderr.
 
+mod catalogs;
 mod game;
 mod model;
 mod render;

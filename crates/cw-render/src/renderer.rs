@@ -392,6 +392,12 @@ impl RenderTarget {
     pub fn color_texture(&self) -> &wgpu::Texture {
         &self.color
     }
+
+    /// Make the next frame expose for its own scene instead of adapting from the last one
+    /// (for unrelated pictures drawn into one target, such as thumbnails).
+    pub fn reset_eye_adaptation(&self) {
+        self.post.reset_adaptation();
+    }
 }
 
 struct DynBuffer {
