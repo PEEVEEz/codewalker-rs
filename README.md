@@ -9,7 +9,7 @@
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey.svg)
 
-[Features](#features) · [Getting started](#getting-started) · [Command line](#command-line) · [MCP server](#mcp-server) · [Workspace](#workspace) · [Contributing](#contributing) · [Credits](#credits)
+[Features](#features) · [Performance](#performance) · [Getting started](#getting-started) · [Command line](#command-line) · [MCP server](#mcp-server) · [Workspace](#workspace) · [Contributing](#contributing) · [Credits](#credits)
 
 </div>
 
@@ -76,6 +76,17 @@ assistants search and inspect the game files.
 | Metadata | Meta, PSO and RBF: read, write and XML import / export. Typed YMAP and YTYP read and save |
 | Audio | AWC (PCM / ADPCM, WAV export), REL read and write |
 | Other | FXC, YPT, YLD, MRF, GTXD, YVR / YWR, CUT, GXT2, peds / vehicles / carcols meta, timecycle, weather, clouds, water, distant lights, train tracks, pop zones, scenarios, cache files, heightmaps, watermaps, DLC setup files |
+
+## Performance
+
+codewalker-rs against the original CodeWalker 3.0 on the same game files.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-dark.svg">
+    <img src="assets/benchmark.svg" alt="Bar chart of time to finish each task. Opening all archives takes 3.06 s in CodeWalker and 1.00 s in codewalker-rs, world startup 4.55 s and 1.45 s, and loading 2,000 files of each type is 18 to 21 times faster" width="100%">
+  </picture>
+</p>
 
 ## Getting started
 
