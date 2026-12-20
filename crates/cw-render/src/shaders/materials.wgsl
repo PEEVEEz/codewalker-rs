@@ -298,15 +298,22 @@ fn variant_surface(in: VsOut, front: bool, deferred: bool) -> VSurface {
 
     // tint palette
     if ((fl & F_TINT) != 0u) {
+        // CodeWalker samples the palette with point filtering (`texsamplertnt`): fetch the exact
+        // texel, a filtered sample blends column 0 with the unused (magenta) last column.
+        let dims = vec2<i32>(textureDimensions(palette_tex));
         var u = in.colour.b;
+        var col: i32;
         if (ext.flags.y == 2u) {
             u = (round(d.a * 255.01) - 32.0) * 0.0078125;
             // weapon palettes: the alpha was the palette column (BasicPS c.a = 1)
             tex_a = 1.0;
+            let c = i32(floor(u * f32(dims.x)));
+            col = ((c % dims.x) + dims.x) % dims.x;
+        } else {
+            col = clamp(i32(floor(u * f32(dims.x))), 0, dims.x - 1);
         }
-        let rows = max(ext.misc.x, 1.0);
-        let tv = (in.tint_row + 0.5) / rows;
-        let pal = textureSampleLevel(palette_tex, samp, vec2<f32>(u, tv), 0.0);
+        let row = (max(i32(in.tint_row), 0)) % max(dims.y, 1);
+        let pal = textureLoad(palette_tex, vec2<i32>(col, row), 0);
         base = vec4<f32>(base.rgb * pal.rgb, base.a);
     }
 
