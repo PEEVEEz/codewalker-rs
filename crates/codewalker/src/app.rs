@@ -236,12 +236,20 @@ impl CodeWalkerApp {
             settings,
             game: Game::default(),
             renderer,
-            dock: DockState::new(vec![Tab {
-                id: 0,
-                key: None,
-                kind: TabKind::Explorer,
-            }]),
-            next_tab: 1,
+            // Explorer and World side by side in the tab row, Explorer active
+            dock: DockState::new(vec![
+                Tab {
+                    id: 0,
+                    key: None,
+                    kind: TabKind::Explorer,
+                },
+                Tab {
+                    id: 1,
+                    key: Some("world".into()),
+                    kind: TabKind::World,
+                },
+            ]),
+            next_tab: 2,
             explorer: Explorer::default(),
             world: WorldView::default(),
             toasts,
