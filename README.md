@@ -85,7 +85,7 @@ codewalker-rs against the original CodeWalker 3.0 on the same game files.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-dark.svg">
-    <img src="assets/benchmark.svg" alt="Bar chart of time to finish each task. Opening all archives takes 3.06 s in CodeWalker and 1.00 s in codewalker-rs, world startup 4.55 s and 1.45 s, and loading 2,000 files of each type is 18 to 21 times faster" width="100%">
+    <img src="assets/benchmark.svg" alt="Bar chart of time to finish each task. Opening all archives takes 2.87 s in CodeWalker and 0.93 s in codewalker-rs, world startup 4.29 s and 1.39 s, and loading 2,000 files of each type is 19 to 22 times faster" width="100%">
   </picture>
 </p>
 

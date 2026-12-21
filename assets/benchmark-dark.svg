@@ -1,18 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="962" viewBox="0 0 960 962" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t"><title id="t">codewalker-rs vs CodeWalker: 3.1× faster world startup, about 20× faster file loading</title><rect x="0.5" y="0.5" width="959" height="961" rx="14" fill="#0d1117" stroke="#30363d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="962" viewBox="0 0 960 962" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t"><title id="t">codewalker-rs vs CodeWalker: 3.1× faster world startup · 3.1× faster to open every archive · 21× faster file loading</title><rect x="0.5" y="0.5" width="959" height="961" rx="14" fill="#0d1117" stroke="#30363d"/>
 <text x="48" y="66" font-size="27" font-weight="600" fill="#f0f6fc" letter-spacing="-0.3">codewalker-rs vs CodeWalker</text>
 <text x="48" y="96" font-size="15" fill="#9198a1">Same GTA V files, same machine. Time to finish each task, lower is better.</text>
 <line x1="48" y1="136" x2="912" y2="136" stroke="#21262d"/>
 <text x="48.0" y="210" font-size="50" font-weight="600" letter-spacing="-1.5" font-variant-numeric="tabular-nums" fill="#f0f6fc">3.1×</text>
 <text x="48.0" y="236" font-size="14.5" font-weight="600" fill="#f0f6fc">faster world startup</text>
-<text x="48.0" y="256" font-size="13" fill="#9198a1">1.45 s vs 4.55 s</text>
+<text x="48.0" y="256" font-size="13" fill="#9198a1">1.39 s vs 4.29 s</text>
 <line x1="336.0" y1="160" x2="336.0" y2="248" stroke="#21262d"/>
 <text x="364.0" y="210" font-size="50" font-weight="600" letter-spacing="-1.5" font-variant-numeric="tabular-nums" fill="#f0f6fc">3.1×</text>
 <text x="364.0" y="236" font-size="14.5" font-weight="600" fill="#f0f6fc">faster to open every archive</text>
-<text x="364.0" y="256" font-size="13" fill="#9198a1">1.00 s vs 3.06 s</text>
+<text x="364.0" y="256" font-size="13" fill="#9198a1">931 ms vs 2.87 s</text>
 <line x1="624.0" y1="160" x2="624.0" y2="248" stroke="#21262d"/>
-<text x="652.0" y="210" font-size="50" font-weight="600" letter-spacing="-1.5" font-variant-numeric="tabular-nums" fill="#f0f6fc">20×</text>
+<text x="652.0" y="210" font-size="50" font-weight="600" letter-spacing="-1.5" font-variant-numeric="tabular-nums" fill="#f0f6fc">21×</text>
 <text x="652.0" y="236" font-size="14.5" font-weight="600" fill="#f0f6fc">faster file loading</text>
-<text x="652.0" y="256" font-size="13" fill="#9198a1">18× to 21× across 5 file types</text>
+<text x="652.0" y="256" font-size="13" fill="#9198a1">19× to 22× across 5 file types</text>
 <line x1="48" y1="284" x2="912" y2="284" stroke="#21262d"/>
 <rect x="48" y="318" width="12" height="12" rx="3" fill="#338ced"/>
 <text x="67" y="328" font-size="13.5" fill="#f0f6fc">CodeWalker</text>
@@ -23,53 +23,53 @@
 <text x="48" y="413.0" font-size="15" font-weight="600" fill="#f0f6fc">Open all archives</text>
 <text x="48" y="431.0" font-size="12.5" fill="#9198a1">every .rpf in the game folder</text>
 <path d="M300.0,401.0 H737.0 Q740.0,401.0 740.0,404.0 V410.0 Q740.0,413.0 737.0,413.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="411.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">3.06 s</text>
-<path d="M300.0,417.0 H440.8 Q443.8,417.0 443.8,420.0 V426.0 Q443.8,429.0 440.8,429.0 H300.0 Z" fill="#e76624"/>
-<text x="453.8" y="427.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">1.00 s</text>
+<text x="750" y="411.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">2.87 s</text>
+<path d="M300.0,417.0 H439.5 Q442.5,417.0 442.5,420.0 V426.0 Q442.5,429.0 439.5,429.0 H300.0 Z" fill="#e76624"/>
+<text x="452.5" y="427.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">931 ms</text>
 <text x="912" y="422.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">3.1×</text>
 <line x1="48" y1="444.0" x2="912" y2="444.0" stroke="#21262d"/>
 <text x="48" y="471.0" font-size="15" font-weight="600" fill="#f0f6fc">World startup</text>
 <text x="48" y="489.0" font-size="12.5" fill="#9198a1">archives, DLC, archetypes, map index</text>
 <path d="M300.0,459.0 H737.0 Q740.0,459.0 740.0,462.0 V468.0 Q740.0,471.0 737.0,471.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="469.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">4.55 s</text>
-<path d="M300.0,475.0 H437.3 Q440.3,475.0 440.3,478.0 V484.0 Q440.3,487.0 437.3,487.0 H300.0 Z" fill="#e76624"/>
-<text x="450.3" y="485.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">1.45 s</text>
+<text x="750" y="469.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">4.29 s</text>
+<path d="M300.0,475.0 H439.2 Q442.2,475.0 442.2,478.0 V484.0 Q442.2,487.0 439.2,487.0 H300.0 Z" fill="#e76624"/>
+<text x="452.2" y="485.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">1.39 s</text>
 <text x="912" y="480.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">3.1×</text>
 <text x="48" y="554" font-size="13" font-weight="600" fill="#9198a1">Loading 2,000 files of each type</text>
 <text x="48" y="600.0" font-size="15" font-weight="600" fill="#f0f6fc">Textures<tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" fill="#9198a1" dx="8">.ytd</tspan></text>
 <path d="M300.0,581.0 H737.0 Q740.0,581.0 740.0,584.0 V590.0 Q740.0,593.0 737.0,593.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="591.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">15.0 s</text>
-<path d="M300.0,597.0 H319.2 Q322.2,597.0 322.2,600.0 V606.0 Q322.2,609.0 319.2,609.0 H300.0 Z" fill="#e76624"/>
-<text x="332.2" y="607.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">755 ms</text>
-<text x="912" y="602.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">19.8×</text>
+<text x="750" y="591.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">15.2 s</text>
+<path d="M300.0,597.0 H317.9 Q320.9,597.0 320.9,600.0 V606.0 Q320.9,609.0 317.9,609.0 H300.0 Z" fill="#e76624"/>
+<text x="330.9" y="607.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">723 ms</text>
+<text x="912" y="602.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">21.1×</text>
 <line x1="48" y1="624.0" x2="912" y2="624.0" stroke="#21262d"/>
 <text x="48" y="658.0" font-size="15" font-weight="600" fill="#f0f6fc">Drawables<tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" fill="#9198a1" dx="8">.ydr</tspan></text>
 <path d="M300.0,639.0 H737.0 Q740.0,639.0 740.0,642.0 V648.0 Q740.0,651.0 737.0,651.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="649.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">7.19 s</text>
-<path d="M300.0,655.0 H317.6 Q320.6,655.0 320.6,658.0 V664.0 Q320.6,667.0 317.6,667.0 H300.0 Z" fill="#e76624"/>
-<text x="330.6" y="665.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">337 ms</text>
-<text x="912" y="660.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">21.3×</text>
+<text x="750" y="649.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">7.07 s</text>
+<path d="M300.0,655.0 H317.4 Q320.4,655.0 320.4,658.0 V664.0 Q320.4,667.0 317.4,667.0 H300.0 Z" fill="#e76624"/>
+<text x="330.4" y="665.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">328 ms</text>
+<text x="912" y="660.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">21.6×</text>
 <line x1="48" y1="682.0" x2="912" y2="682.0" stroke="#21262d"/>
 <text x="48" y="716.0" font-size="15" font-weight="600" fill="#f0f6fc">Fragments<tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" fill="#9198a1" dx="8">.yft</tspan></text>
 <path d="M300.0,697.0 H737.0 Q740.0,697.0 740.0,700.0 V706.0 Q740.0,709.0 737.0,709.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="707.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">11.9 s</text>
-<path d="M300.0,713.0 H322.0 Q325.0,713.0 325.0,716.0 V722.0 Q325.0,725.0 322.0,725.0 H300.0 Z" fill="#e76624"/>
-<text x="335.0" y="723.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">677 ms</text>
-<text x="912" y="718.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">17.6×</text>
+<text x="750" y="707.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">12.4 s</text>
+<path d="M300.0,713.0 H319.7 Q322.7,713.0 322.7,716.0 V722.0 Q322.7,725.0 319.7,725.0 H300.0 Z" fill="#e76624"/>
+<text x="332.7" y="723.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">640 ms</text>
+<text x="912" y="718.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">19.4×</text>
 <line x1="48" y1="740.0" x2="912" y2="740.0" stroke="#21262d"/>
 <text x="48" y="774.0" font-size="15" font-weight="600" fill="#f0f6fc">Collisions<tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" fill="#9198a1" dx="8">.ybn</tspan></text>
 <path d="M300.0,755.0 H737.0 Q740.0,755.0 740.0,758.0 V764.0 Q740.0,767.0 737.0,767.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="765.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">6.23 s</text>
-<path d="M300.0,771.0 H318.6 Q321.6,771.0 321.6,774.0 V780.0 Q321.6,783.0 318.6,783.0 H300.0 Z" fill="#e76624"/>
-<text x="331.6" y="781.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">306 ms</text>
-<text x="912" y="776.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">20.3×</text>
+<text x="750" y="765.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">6.13 s</text>
+<path d="M300.0,771.0 H317.9 Q320.9,771.0 320.9,774.0 V780.0 Q320.9,783.0 317.9,783.0 H300.0 Z" fill="#e76624"/>
+<text x="330.9" y="781.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">291 ms</text>
+<text x="912" y="776.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">21.0×</text>
 <line x1="48" y1="798.0" x2="912" y2="798.0" stroke="#21262d"/>
 <text x="48" y="832.0" font-size="15" font-weight="600" fill="#f0f6fc">Map placements<tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" fill="#9198a1" dx="8">.ymap</tspan></text>
 <path d="M300.0,813.0 H737.0 Q740.0,813.0 740.0,816.0 V822.0 Q740.0,825.0 737.0,825.0 H300.0 Z" fill="#338ced"/>
-<text x="750" y="823.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">2.36 s</text>
-<path d="M300.0,829.0 H318.1 Q321.1,829.0 321.1,832.0 V838.0 Q321.1,841.0 318.1,841.0 H300.0 Z" fill="#e76624"/>
-<text x="331.1" y="839.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">113 ms</text>
-<text x="912" y="834.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">20.8×</text>
+<text x="750" y="823.5" font-size="12.5" font-variant-numeric="tabular-nums" fill="#9198a1">2.28 s</text>
+<path d="M300.0,829.0 H318.7 Q321.7,829.0 321.7,832.0 V838.0 Q321.7,841.0 318.7,841.0 H300.0 Z" fill="#e76624"/>
+<text x="331.7" y="839.5" font-size="12.5" font-weight="600" font-variant-numeric="tabular-nums" fill="#f0f6fc">113 ms</text>
+<text x="912" y="834.0" font-size="20" font-weight="600" text-anchor="end" letter-spacing="-0.3" font-variant-numeric="tabular-nums" fill="#f0f6fc">20.2×</text>
 <line x1="48" y1="892" x2="912" y2="892" stroke="#21262d"/>
-<text x="48" y="922" font-size="12.5" fill="#6e7681">CodeWalker 3.0 dev46 · codewalker-rs 0.2.0 · AMD Ryzen 7 7435HS, 24 GB RAM · median of 5 runs, warm file cache</text>
+<text x="48" y="922" font-size="12.5" fill="#6e7681">CodeWalker 3.0 dev46 · codewalker-rs 0.3.0 · AMD Ryzen 7 7435HS, 24 GB RAM · median of 5 runs, warm file cache</text>
 </svg>
