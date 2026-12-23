@@ -31,6 +31,8 @@ pub struct OverlayEntity {
     pub ymap_hash: u32,
     /// Index in the ymap's entity list.
     pub index: usize,
+    /// For an MLO instance: the entity sets it shows (its rooms' entities are drawn).
+    pub mlo_sets: Option<Vec<u32>>,
 }
 
 /// What the world view should draw for the project.
@@ -52,6 +54,9 @@ pub struct Overlay {
     /// Archetypes of the project's ytyp files: the world uses them instead of the game's of the
     /// same hash (`GameFileCache.AddProjectArchetype`), so edits of interiors show.
     pub archetypes: Vec<Arc<cw_world::archetype::Archetype>>,
+    /// Model and texture files of the project: the world uses them instead of the game's of the
+    /// same name (`GameFileCache.AddProjectFile`).
+    pub files: Vec<(cw_world::FileKind, u32, cw_world::CachedFile)>,
 }
 
 static OVERLAY: RwLock<Option<Arc<Overlay>>> = RwLock::new(None);
@@ -114,9 +119,11 @@ pub fn apply(
     *CAMERA.lock() = (camera_pos, camera_dir);
     let Some(o) = OVERLAY.read().clone() else {
         cache.set_project_archetypes(Vec::new());
+        cache.set_project_files(Vec::new());
         return vis;
     };
     cache.set_project_archetypes(o.archetypes.clone());
+    cache.set_project_files(o.files.clone());
     if o.hide_gtav_map {
         vis.clear();
     } else if !o.hidden_ymaps.is_empty() {
@@ -136,11 +143,29 @@ pub fn apply(
         if dist > ld * lod_mult.max(0.01) {
             continue;
         }
-        let (drawable, pending) = match cache.try_get_drawable(&arch) {
-            LoadState::Loaded(d) => (Some(d), false),
-            LoadState::Pending => (None, true),
-            _ => (None, false),
-        };
+        // an interior: its rooms' entities (`MloInstanceData`)
+        if let (Some(sets), Some(mlo)) = (&e.mlo_sets, arch.mlo()) {
+            let (_, rot, pos) = e.matrix.to_scale_rotation_translation();
+            for c in cw_world::interior_entities(cache, mlo, pos, rot, sets) {
+                let (drawable, pending) = drawable_state(cache, &c.archetype);
+                vis.push(VisibleEntity {
+                    archetype_hash: c.archetype.hash,
+                    archetype: c.archetype,
+                    world_matrix: c.matrix,
+                    lod_level: c.lod_level,
+                    drawable,
+                    drawable_pending: pending,
+                    ymap_hash: e.ymap_hash,
+                    entity_index: e.index,
+                    interior_index: Some(c.index),
+                    distance: c.position.distance(camera_pos),
+                    bs_center: c.bs_center,
+                    bs_radius: c.bs_radius,
+                });
+            }
+            continue;
+        }
+        let (drawable, pending) = drawable_state(cache, &arch);
         let (scale, _, _) = e.matrix.to_scale_rotation_translation();
         let bs_center = e.matrix.transform_point3(arch.bs_centre());
         vis.push(VisibleEntity {
@@ -161,6 +186,17 @@ pub fn apply(
     vis
 }
 
+fn drawable_state(
+    cache: &GameFileCache,
+    arch: &cw_world::archetype::Archetype,
+) -> (Option<cw_world::DrawableRef>, bool) {
+    match cache.try_get_drawable(arch) {
+        LoadState::Loaded(d) => (Some(d), false),
+        LoadState::Pending => (None, true),
+        _ => (None, false),
+    }
+}
+
 /// World hook: add the project's lines (paths, tracks, selection) to the scene.
 pub fn draw(scene: &mut Scene) {
     let Some(o) = OVERLAY.read().clone() else {
@@ -168,5 +204,92 @@ pub fn draw(scene: &mut Scene) {
     };
     for (a, b, c) in &o.lines {
         scene.add_line(*a, *b, *c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::cwproj::ProjectFileKind;
+    use crate::project::model::{Project, parse_file};
+
+    /// A whole MLO resource (ymap + ytyp + models + textures) imported into a project shows its
+    /// interior in the world with the project's models (`MLO_DIR` = the resource's stream folder).
+    #[test]
+    #[ignore = "needs GTA_FOLDER and MLO_DIR"]
+    fn imported_interior_is_drawn_with_the_project_models() {
+        let (Ok(folder), Ok(dir)) = (std::env::var("GTA_FOLDER"), std::env::var("MLO_DIR")) else {
+            eprintln!("GTA_FOLDER / MLO_DIR not set");
+            return;
+        };
+        let keys = std::env::var("CW_KEYS").ok().map(std::path::PathBuf::from);
+        cw_crypto::GtaKeys::load_for_game(&folder, false, keys.as_deref()).expect("keys");
+        let opts = cw_rpf::manager::RpfManagerOptions::default();
+        let rpf =
+            Arc::new(cw_rpf::RpfManager::init_with_progress(&folder, &opts, &|_| {}).expect("rpf"));
+        let cache = Arc::new(GameFileCache::new(rpf, cw_world::CacheOptions::default()));
+        cache.init(|_| {});
+
+        let mut p = Project::default();
+        for f in std::fs::read_dir(&dir).expect("MLO_DIR") {
+            let path = f.expect("entry").path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let kind = match path.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+                Some(e) if e == "ymap" => ProjectFileKind::Ymap,
+                Some(e) if e == "ytyp" => ProjectFileKind::Ytyp,
+                Some(e) if e == "ydr" => ProjectFileKind::Ydr,
+                Some(e) if e == "ydd" => ProjectFileKind::Ydd,
+                Some(e) if e == "yft" => ProjectFileKind::Yft,
+                Some(e) if e == "ytd" => ProjectFileKind::Ytd,
+                _ => continue,
+            };
+            let data = parse_file(kind, &name, std::fs::read(&path).unwrap()).expect(&name);
+            p.add_entry(kind, name, path, data);
+        }
+        let o = crate::project::tools::build_overlay(&p, true, true, None, Some(&cache));
+        assert!(
+            !o.files.is_empty(),
+            "the models and textures are handed to the world"
+        );
+        let mlo = o
+            .entities
+            .iter()
+            .find(|e| e.mlo_sets.is_some())
+            .expect("an MLO instance");
+        let at = mlo.matrix.w_axis.truncate();
+        publish(Some(o.clone()));
+        let mut vis = Vec::new();
+        for _ in 0..500 {
+            vis = apply(&cache, at + Vec3::Z * 3.0, Vec3::Y, 1.0, Vec::new());
+            if !vis.iter().any(|v| v.drawable_pending) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cache.begin_frame();
+        }
+        publish(None);
+
+        let inside: Vec<_> = vis.iter().filter(|v| v.interior_index.is_some()).collect();
+        let drawn = inside.iter().filter(|v| v.drawable.is_some()).count();
+        for v in &inside {
+            println!(
+                "{:<32} {}",
+                cw_world::search::name_of(v.archetype_hash),
+                if v.drawable.is_some() {
+                    "drawn"
+                } else {
+                    "no model"
+                }
+            );
+        }
+        println!("{drawn} of {} interior entities have a model", inside.len());
+        assert!(!inside.is_empty(), "the interior's entities are added");
+        assert!(drawn * 2 >= inside.len(), "most have a model");
+        // the project's textures are found for its models
+        for (kind, hash, _) in &o.files {
+            if *kind == cw_world::FileKind::Ytd {
+                assert!(matches!(cache.request_ytd(*hash), LoadState::Loaded(_)));
+            }
+        }
     }
 }

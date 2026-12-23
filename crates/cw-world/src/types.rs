@@ -123,6 +123,40 @@ pub enum CachedFile {
     Ynv(Arc<YnvFile>),
 }
 
+impl std::fmt::Debug for CachedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            CachedFile::Ydr(_) => "Ydr",
+            CachedFile::Ydd(_) => "Ydd",
+            CachedFile::Ytd(_) => "Ytd",
+            CachedFile::Yft(_) => "Yft",
+            CachedFile::Ybn(_) => "Ybn",
+            CachedFile::Ymap(_) => "Ymap",
+            CachedFile::Ynd(_) => "Ynd",
+            CachedFile::Ynv(_) => "Ynv",
+        };
+        write!(f, "CachedFile::{kind}")
+    }
+}
+
+impl CachedFile {
+    /// True if both hold the same parsed file (the same allocation).
+    pub fn same_file(&self, other: &CachedFile) -> bool {
+        use CachedFile as C;
+        match (self, other) {
+            (C::Ydr(a), C::Ydr(b)) => Arc::ptr_eq(a, b),
+            (C::Ydd(a), C::Ydd(b)) => Arc::ptr_eq(a, b),
+            (C::Ytd(a), C::Ytd(b)) => Arc::ptr_eq(a, b),
+            (C::Yft(a), C::Yft(b)) => Arc::ptr_eq(a, b),
+            (C::Ybn(a), C::Ybn(b)) => Arc::ptr_eq(a, b),
+            (C::Ymap(a), C::Ymap(b)) => Arc::ptr_eq(a, b),
+            (C::Ynd(a), C::Ynd(b)) => Arc::ptr_eq(a, b),
+            (C::Ynv(a), C::Ynv(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 macro_rules! into_variant {
     ($($fn:ident, $variant:ident, $ty:ty;)*) => {
         impl CachedFile {

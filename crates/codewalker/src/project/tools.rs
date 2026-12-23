@@ -239,6 +239,86 @@ pub fn entity_matrix(e: &cw_meta::ymap::YmapEntity) -> Mat4 {
     }
 }
 
+type FileSnap = (u64, (cw_world::FileKind, u32, cw_world::CachedFile));
+static FILE_SNAPS: parking_lot::Mutex<Vec<FileSnap>> = parking_lot::Mutex::new(Vec::new());
+
+/// Cheap fingerprint of a file's bytes: its length, the first and last 64 KiB and every 4 KiB.
+fn bytes_fingerprint(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.len().hash(&mut h);
+    b[..b.len().min(1 << 16)].hash(&mut h);
+    b[b.len().saturating_sub(1 << 16)..].hash(&mut h);
+    for x in b.iter().step_by(4096) {
+        x.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Parse a model or texture file of the project (`.ydr`, `.ydd`, `.yft`, `.ytd`).
+fn parse_project_file(
+    name: &str,
+    bytes: &[u8],
+) -> Option<(cw_world::FileKind, cw_world::CachedFile)> {
+    use cw_world::{CachedFile, FileKind};
+    let ext = name.rsplit('.').next()?.to_ascii_lowercase();
+    let kind = match ext.as_str() {
+        "ydr" => FileKind::Ydr,
+        "ydd" => FileKind::Ydd,
+        "yft" => FileKind::Yft,
+        "ytd" => FileKind::Ytd,
+        _ => return None,
+    };
+    let parsed = cw_rpf::rsc7::parse_rsc7(bytes).and_then(|raw| {
+        Ok(match kind {
+            FileKind::Ydr => CachedFile::Ydr(Arc::new(
+                cw_resource::drawable::Drawable::from_resource(&raw)?,
+            )),
+            FileKind::Ydd => CachedFile::Ydd(Arc::new(
+                cw_resource::drawable::DrawableDictionary::from_resource(&raw)?,
+            )),
+            FileKind::Yft => {
+                CachedFile::Yft(Arc::new(cw_resource::frag::FragType::from_resource(&raw)?))
+            }
+            _ => CachedFile::Ytd(Arc::new(
+                cw_resource::texture::TextureDictionary::from_resource(&raw)?,
+            )),
+        })
+    });
+    match parsed {
+        Ok(f) => Some((kind, f)),
+        Err(e) => {
+            log::warn!("project file {name}: {e}");
+            None
+        }
+    }
+}
+
+/// The project's model and texture files (`AddProjectFile`), parsed once per content: the world
+/// draws them instead of the game's files of the same name.
+pub fn project_files(p: &Project) -> Vec<(cw_world::FileKind, u32, cw_world::CachedFile)> {
+    let mut snaps = FILE_SNAPS.lock();
+    let mut next: Vec<FileSnap> = Vec::new();
+    for e in &p.files {
+        let FileData::Raw(bytes) = &e.data else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let fp = bytes_fingerprint(bytes) ^ u64::from(joaat_lower(&e.name));
+        if let Some(s) = snaps.iter().find(|s| s.0 == fp) {
+            next.push(s.clone());
+            continue;
+        }
+        if let Some((kind, f)) = parse_project_file(&e.name, bytes) {
+            next.push((fp, (kind, joaat_lower(&e.stem()), f)));
+        }
+    }
+    *snaps = next;
+    snaps.iter().map(|s| s.1.clone()).collect()
+}
+
 type ArchSnap = (u32, u64, Vec<Arc<cw_world::archetype::Archetype>>);
 static ARCH_SNAPS: parking_lot::Mutex<Vec<ArchSnap>> = parking_lot::Mutex::new(Vec::new());
 
@@ -307,7 +387,13 @@ pub fn build_overlay(
                 o.hidden_ymaps.insert(hash);
                 seen.insert(hash);
                 for (i, ent) in y.all_entities.iter().enumerate() {
+                    let mlo_sets = ent.mlo.as_ref().map(|m| {
+                        y.meta
+                            .hash_array(&m.default_entity_sets)
+                            .unwrap_or_default()
+                    });
                     o.entities.push(OverlayEntity {
+                        mlo_sets,
                         archetype: ent.def.archetype_name,
                         matrix: entity_matrix(ent),
                         lod_dist: ent.def.lod_dist,
@@ -411,6 +497,7 @@ pub fn build_overlay(
         .collect();
     o.world_items.ynvs = crate::world::project_items::snapshot_ynvs(&ynvs);
     o.archetypes = project_archetypes(p);
+    o.files = project_files(p);
     if let Some(r) = selected
         && let Some(v) = get_item(p, r)
     {

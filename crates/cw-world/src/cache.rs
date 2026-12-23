@@ -74,6 +74,9 @@ pub struct GameFileCache {
     /// Archetypes of the project's ytyp files (`GameFileCache.projectArchetypes`): they win over
     /// the game's archetypes of the same hash.
     project_archetypes: RwLock<HashMap<u32, Arc<Archetype>>>,
+    /// Model and texture files of the project (`GameFileCache.AddProjectFile`): they win over the
+    /// game's files of the same name.
+    project_files: RwLock<HashMap<FileKey, CachedFile>>,
 }
 
 fn size_factor(kind: FileKind) -> f32 {
@@ -273,6 +276,7 @@ impl GameFileCache {
             shared,
             workers: Mutex::new(workers),
             project_archetypes: RwLock::new(HashMap::new()),
+            project_files: RwLock::new(HashMap::new()),
         }
     }
 
@@ -391,6 +395,39 @@ impl GameFileCache {
     }
 
     /// `GetMapNode`.
+    /// Replace the project's model and texture files (ydr, ydd, yft, ytd by name hash). Returns
+    /// true if the set changed (the same `Arc`s keep it unchanged).
+    pub fn set_project_files(&self, files: Vec<(FileKind, u32, CachedFile)>) -> bool {
+        let next: HashMap<FileKey, CachedFile> = files
+            .into_iter()
+            .map(|(k, h, f)| (FileKey::new(k, h), f))
+            .collect();
+        let mut cur = self.project_files.write();
+        let same = cur.len() == next.len()
+            && next
+                .iter()
+                .all(|(k, f)| cur.get(k).is_some_and(|c| c.same_file(f)));
+        if same {
+            return false;
+        }
+        *cur = next;
+        true
+    }
+
+    /// The project's file of this kind and name, if it has one.
+    pub fn project_file(&self, kind: FileKind, hash: u32) -> Option<CachedFile> {
+        let files = self.project_files.read();
+        if files.is_empty() {
+            return None;
+        }
+        files.get(&FileKey::new(kind, hash)).cloned()
+    }
+
+    /// True if the project or the game has this file.
+    pub fn has_file(&self, kind: FileKind, hash: u32) -> bool {
+        self.project_file(kind, hash).is_some() || self.index().entry(kind, hash).is_some()
+    }
+
     pub fn map_node(&self, hash: u32) -> Option<Arc<MapDataStoreNode>> {
         self.index().map_node(hash).cloned()
     }
@@ -423,6 +460,9 @@ impl GameFileCache {
 
     /// Non-blocking request of any file kind.
     pub fn request(&self, kind: FileKind, hash: u32) -> LoadState<CachedFile> {
+        if let Some(f) = self.project_file(kind, hash) {
+            return LoadState::Loaded(f);
+        }
         self.shared.drain();
         let key = FileKey::new(kind, hash);
         let mut st = self.shared.store.lock();
@@ -449,6 +489,9 @@ impl GameFileCache {
 
     /// Blocking load of any file kind on the calling thread; the result is cached.
     pub fn load(&self, kind: FileKind, hash: u32) -> LoadState<CachedFile> {
+        if let Some(f) = self.project_file(kind, hash) {
+            return LoadState::Loaded(f);
+        }
         self.shared.drain();
         let key = FileKey::new(kind, hash);
         {
@@ -503,10 +546,10 @@ impl GameFileCache {
             }
         }
         let idx = self.index();
-        if idx.global.ydr.contains_key(&hash) {
+        if self.project_file(FileKind::Ydr, hash).is_some() || idx.global.ydr.contains_key(&hash) {
             return self.request_ydr(hash).map(DrawableRef::Drawable);
         }
-        if idx.global.yft.contains_key(&hash) {
+        if self.project_file(FileKind::Yft, hash).is_some() || idx.global.yft.contains_key(&hash) {
             return self.request_yft(hash).and_then(|f| {
                 if f.drawable.is_some() {
                     LoadState::Loaded(DrawableRef::Frag(f))
@@ -605,7 +648,7 @@ impl GameFileCache {
     }
 
     fn search_txd(&self, idx: &GameIndex, txd: u32, tex: u32) -> TextureLookup {
-        if !idx.global.ytd.contains_key(&txd) {
+        if !idx.global.ytd.contains_key(&txd) && self.project_file(FileKind::Ytd, txd).is_none() {
             return TextureLookup::NotFound;
         }
         match self.request_ytd(txd) {

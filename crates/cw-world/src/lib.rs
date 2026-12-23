@@ -31,5 +31,6 @@ pub use cache::{CacheStats, GameFileCache};
 pub use lod::{LodLevel, LodTree};
 pub use types::*;
 pub use world::{
-    ViewOverride, VisibilityOptions, VisibleEntity, World, YmapViewSpec, groups_allow,
+    InteriorEntity, ViewOverride, VisibilityOptions, VisibleEntity, World, YmapViewSpec,
+    groups_allow, interior_entities,
 };

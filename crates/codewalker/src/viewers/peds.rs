@@ -369,6 +369,13 @@ fn first_drawable_of(e: &EntryRef) -> Option<Drawable> {
     }
 }
 
+/// True if the ped has a texture of this name (without loading it).
+fn has_texture(assets: &PedAssets, name: &str) -> bool {
+    let h = joaat_lower(name);
+    assets.ytd.as_ref().is_some_and(|d| d.find(h).is_some())
+        || assets.texture_files.contains_key(&h)
+}
+
 fn find_texture(
     assets: &PedAssets,
     files: &HashMap<u32, EntryRef>,
@@ -381,6 +388,16 @@ fn find_texture(
     let e = files.get(&h)?;
     let d = load_ytd(e)?;
     d.textures.first().map(|t| Arc::new(t.clone()))
+}
+
+/// GPU cache key of a ped's diffuse texture. Every ped names its textures the same way
+/// (`uppr_diff_000_a_uni`), so the ped is part of the key, or the next ped drawn would get the
+/// textures of the first one.
+fn override_key(ped: &str, texture: &str) -> u64 {
+    crate::convert::texture_key(
+        joaat_lower(&format!("{ped}:ped_diffuse_override")),
+        joaat_lower(texture),
+    )
 }
 
 /// Convert a drawable with diffuse override (`SetComponentDrawable` + `RenderPedComponent`).
@@ -401,7 +418,11 @@ fn convert_with_override(
         .as_ref()
         .and_then(|g| g.texture_dictionary.as_ref())
     {
-        set.add(joaat_lower(&format!("{name}.embedded")), d.clone());
+        // drawable names repeat between peds too (`uppr_000_u`)
+        set.add(
+            joaat_lower(&format!("{}/{name}.embedded", assets.name)),
+            d.clone(),
+        );
     }
     let mut tex = TextureCtx {
         set: &set,
@@ -416,8 +437,7 @@ fn convert_with_override(
     };
     let mut conv = convert_drawable(name, &drawable.base, &shader_for, &mut tex, Some(0));
     if let Some(t) = tex_override {
-        let key =
-            crate::convert::texture_key(joaat_lower("ped_diffuse_override"), joaat_lower(&t.name));
+        let key = override_key(&assets.name, &t.name);
         if let Ok(input) = crate::convert::texture_input(t, Some(key), supports_bc) {
             for l in conv.lods.iter_mut() {
                 for m in l.iter_mut() {
@@ -623,8 +643,15 @@ pub fn load_ped(mgr: &RpfManager, init: &PedInitData, supports_bc: bool) -> Load
     let mut errors = Vec::new();
     if let Some(vi) = &assets.variation {
         for c in 0..12 {
-            let items = component_items(vi, c);
-            if let Some(it) = items.into_iter().next() {
+            // the first item whose texture exists (the marines' first tops and trousers have
+            // none in the game files), else the first
+            let mut items = component_items(vi, c);
+            let pick = items
+                .iter()
+                .position(|it| it.texture_name.is_empty() || has_texture(&assets, &it.texture_name))
+                .unwrap_or(0);
+            if pick < items.len() {
+                let it = items.swap_remove(pick);
                 match load_component(&assets, &it.drawable_name, &it.texture_name, supports_bc) {
                     Ok(mut p) => {
                         p.tag = format!("component:{c}");
@@ -1630,15 +1657,26 @@ mod tests {
         Some(Renderer::from_device(device, queue))
     }
 
+    #[test]
+    fn ped_textures_of_the_same_name_are_kept_apart() {
+        let a = override_key("a_m_y_hipster_01", "uppr_diff_000_a_uni");
+        let b = override_key("s_m_y_cop_01", "uppr_diff_000_a_uni");
+        assert_ne!(a, b);
+        assert_eq!(a, override_key("A_M_Y_Hipster_01", "UPPR_diff_000_a_uni"));
+    }
+
     fn manager() -> Option<RpfManager> {
         let game = std::env::var("GTA_FOLDER")
             .unwrap_or_else(|_| r"C:\Program Files\Epic Games\GTAV".to_string());
         if !std::path::Path::new(&game).is_dir() {
             return None;
         }
-        let cache = std::path::PathBuf::from(std::env::var("APPDATA").ok()?)
-            .join("codewalker-rs")
-            .join("keys.bin");
+        let cache = match std::env::var("CW_KEYS") {
+            Ok(k) => std::path::PathBuf::from(k),
+            Err(_) => std::path::PathBuf::from(std::env::var("APPDATA").ok()?)
+                .join("codewalker-rs")
+                .join("keys.bin"),
+        };
         let keys =
             cw_crypto::GtaKeys::load_for_game(std::path::Path::new(&game), false, Some(&cache))
                 .ok()?;
@@ -1813,5 +1851,39 @@ mod tests {
             img.save(std::path::Path::new(&dir).join("player_zero_walk.png"))
                 .unwrap();
         }
+    }
+
+    /// Every ped's default look has a diffuse texture on every geometry (prints the ones that
+    /// do not; a few hair cards have none in the game files either).
+    #[test]
+    #[ignore = "needs the game"]
+    fn default_peds_are_textured() {
+        let Some(mgr) = manager() else { return };
+        let cat = load_catalog(&mgr);
+        let (mut bad, mut total) = (0, 0);
+        for init in &cat.peds {
+            total += 1;
+            let l = load_ped(&mgr, init, true);
+            let mut lines = Vec::new();
+            for (_, it, p) in &l.defaults {
+                let without = p.conv.lods[0]
+                    .iter()
+                    .flat_map(|m| &m.geometries)
+                    .filter(|g| g.mesh.material.diffuse.is_none())
+                    .count();
+                if without > 0 {
+                    lines.push(format!(
+                        "  {} {:?}: {without} untextured",
+                        it.drawable_name, it.texture_name
+                    ));
+                }
+            }
+            if !lines.is_empty() {
+                bad += 1;
+                println!("{}:\n{}", init.name, lines.join("\n"));
+            }
+        }
+        println!("{bad} of {total} peds with untextured parts");
+        assert!(bad * 50 < total, "{bad} of {total}");
     }
 }

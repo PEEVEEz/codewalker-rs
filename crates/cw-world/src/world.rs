@@ -731,57 +731,35 @@ impl World {
         };
         let r = inst.def.rotation;
         let mlo_q = Quat::from_xyzw(r.x, r.y, r.z, r.w);
-        let mlo_pos = node.position;
-
-        let mut defs: Vec<(usize, &cw_meta::ymap::CEntityDef)> = Vec::new();
-        for (i, d) in mlo.entities.iter().enumerate() {
-            defs.push((i, d));
-        }
-        let mut next = mlo.entities.len();
-        for set in &mlo.entity_sets {
-            if node.default_entity_sets.contains(&set.def.name) {
-                for d in &set.entities {
-                    defs.push((next, d));
-                    next += 1;
-                }
-            } else {
-                next += set.entities.len();
-            }
-        }
-        for (i, d) in defs {
-            let Some(ia) = self.cache.archetype(d.archetype_name) else {
-                continue;
-            };
-            if !final_render_ok(&ia, d.flags, opts) {
+        for c in interior_entities(
+            &self.cache,
+            mlo,
+            node.position,
+            mlo_q,
+            &node.default_entity_sets,
+        ) {
+            if !final_render_ok(&c.archetype, c.flags, opts) || !level_shown(c.lod_level, opts) {
                 continue;
             }
-            let level = LodLevel::from_i32(d.lod_level);
-            if !level_shown(level, opts) {
-                continue;
-            }
-            let pos = mlo_pos + mlo_q * d.position;
-            let q = mlo_q * d.orientation();
-            let m = Mat4::from_scale_rotation_translation(d.scale(), q, pos);
             let state = if opts.resolve_drawables {
-                self.cache.try_get_drawable(&ia)
+                self.cache.try_get_drawable(&c.archetype)
             } else {
                 LoadState::Missing
             };
-            let scale = d.scale();
             let pending = state.is_pending();
             out.push(VisibleEntity {
-                archetype_hash: ia.hash,
-                bs_center: m.transform_point3(ia.bs_centre()),
-                bs_radius: ia.bs_radius() * scale.x.abs().max(scale.z.abs()),
-                archetype: ia,
-                world_matrix: m,
-                lod_level: level,
+                archetype_hash: c.archetype.hash,
+                bs_center: c.bs_center,
+                bs_radius: c.bs_radius,
+                archetype: c.archetype,
+                world_matrix: c.matrix,
+                lod_level: c.lod_level,
                 drawable: state.loaded(),
                 drawable_pending: pending,
                 ymap_hash: slot.hash,
                 entity_index: node.entity_index,
-                interior_index: Some(i),
-                distance: (pos - cam).length(),
+                interior_index: Some(c.index),
+                distance: (c.position - cam).length(),
             });
         }
     }
@@ -896,4 +874,72 @@ mod light_tests {
             [(10, Arc::new(vec![Vec3::ONE]))].into_iter().collect();
         assert!(patch_light_positions(&ymaps, &bad, &moves).is_empty());
     }
+}
+
+/// An entity of an interior placed in the world.
+#[derive(Clone, Debug)]
+pub struct InteriorEntity {
+    /// Index in the MLO's entity list (entity set entities follow the room entities).
+    pub index: usize,
+    /// The entity's archetype.
+    pub archetype: Arc<Archetype>,
+    /// World matrix.
+    pub matrix: Mat4,
+    /// World position.
+    pub position: Vec3,
+    /// LOD level.
+    pub lod_level: LodLevel,
+    /// Entity flags.
+    pub flags: u32,
+    /// Entity LOD distance (0 = the archetype's).
+    pub lod_dist: f32,
+    /// Bounding sphere centre in the world.
+    pub bs_center: Vec3,
+    /// Bounding sphere radius.
+    pub bs_radius: f32,
+}
+
+/// The entities of an MLO placed at `pos` with rotation `rot`: the room entities and those of the
+/// entity sets listed in `default_sets` (`MloInstanceData.CreateYmapEntities`). Entities whose
+/// archetype is unknown are left out.
+pub fn interior_entities(
+    cache: &GameFileCache,
+    mlo: &cw_meta::ytyp::MloData,
+    pos: Vec3,
+    rot: Quat,
+    default_sets: &[u32],
+) -> Vec<InteriorEntity> {
+    let mut defs: Vec<(usize, &cw_meta::ymap::CEntityDef)> =
+        mlo.entities.iter().enumerate().collect();
+    let mut next = mlo.entities.len();
+    for set in &mlo.entity_sets {
+        if default_sets.contains(&set.def.name) {
+            for d in &set.entities {
+                defs.push((next, d));
+                next += 1;
+            }
+        } else {
+            next += set.entities.len();
+        }
+    }
+    defs.into_iter()
+        .filter_map(|(index, d)| {
+            let archetype = cache.archetype(d.archetype_name)?;
+            let position = pos + rot * d.position;
+            let scale = d.scale();
+            let matrix =
+                Mat4::from_scale_rotation_translation(scale, rot * d.orientation(), position);
+            Some(InteriorEntity {
+                index,
+                bs_center: matrix.transform_point3(archetype.bs_centre()),
+                bs_radius: archetype.bs_radius() * scale.x.abs().max(scale.z.abs()),
+                archetype,
+                matrix,
+                position,
+                lod_level: LodLevel::from_i32(d.lod_level),
+                flags: d.flags,
+                lod_dist: d.lod_dist,
+            })
+        })
+        .collect()
 }
